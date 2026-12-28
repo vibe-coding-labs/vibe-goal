@@ -113,11 +113,19 @@ pub fn methodology_desc(name: &str) -> &'static str {
     }
 }
 
+/// 交付文档的组织约定（写进续跑/开工提示与 help）：一次说清、全仓库统一，避免 agent 把
+/// 产物平铺在 `docs/` 根。过程性产物（report/retro/review/handoff/audit）留在会话目录，
+/// 进仓库的长期文档按类别分层并进 `docs/README.md` 索引。
+pub const DOCS_CONVENTION: &str = "文档落盘约定：过程性产物（report/retro/review/handoff/audit）留在 `.vibe-anchor/goal/sessions/<sid>/` 不进仓库；要进仓库的长期文档放 `docs/<类别>/YYYY-MM-DD-<slug>.md`（plans/audits/design/ops/guides/notes/archive），`docs/` 根只放 README 索引，禁止平铺；每个新文档在 `docs/README.md` 补一行索引；被取代的旧文档移到 `docs/archive/` 而不是原地改写结论。";
+
+/// 续跑/开工提示里用的极短版（每轮注入，必须控制长度）。
+pub const DOCS_CONVENTION_SHORT: &str = "文档：长期产物入 `docs/<类别>/`（plans/audits/design/ops/guides/notes/archive）并更新 `docs/README.md` 索引，不放 `docs/` 根；过程性产物留在 `.vibe-anchor/goal/sessions/<sid>/`。";
+
 /// 各阶段的通用要求（写进续跑提示，引导 agent 按方法论做事）。
 pub fn phase_requirement(name: &str) -> &'static str {
     match name {
         "research" => "调研现状：读相关代码/文档/测试/配置，写清现状、约束与影响面，禁止凭猜动手",
-        "plan" => "写清改动方案：要改哪些文件/函数、边界情况、测试计划、风险与回滚点",
+        "plan" => "写清改动方案：要改哪些文件/函数、边界情况、测试计划、风险与回滚点；同时规划文档产物落在 docs/<类别>/（见文档落盘约定）",
         "tdd" | "red" => {
             "测试先行（RED）：先写会失败的测试并实际运行看到红色输出（把失败输出留作证据），不要先写实现"
         }
@@ -125,7 +133,7 @@ pub fn phase_requirement(name: &str) -> &'static str {
         "tdd-refactor" | "refactor" => {
             "REFACTOR：消除重复/理顺结构，行为不变，每步重构后跑全量测试仍绿"
         }
-        "implement" => "实现：把改动真正写完整（含错误处理、边界、必要测试），跑通构建/测试",
+        "implement" => "实现：把改动真正写完整（含错误处理、边界、必要测试），跑通构建/测试；长期文档按 docs/<类别>/ 落盘并更新 docs/README.md 索引",
         "review" => {
             "自审：逐条对照验收标准检查漏改/回归/边界/TODO，核对证据可复核（`vibe-goal review` 生成 review-<task>.md）"
         }
@@ -2151,6 +2159,8 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
             h.note
         ));
     }
+    let path = docs_suggested_path(st, None, now);
+    out.push_str(&docs_placement_lines(false, &path));
     out
 }
 
@@ -2160,6 +2170,61 @@ fn task_review_passed(t: &Task) -> bool {
 }
 
 /// 把报告写到当前会话的 `.vibe-anchor/goal/sessions/<session_id>/report.md`，返回路径。
+/// 今日日期前缀（YYYY-MM-DD），用于 docs 文档命名。
+fn today_slug(now: i64) -> String {
+    crate::util::fmt_time(now).chars().take(10).collect()
+}
+
+/// 建议文档归档路径：按任务类别给出 `docs/<类别>/YYYY-MM-DD-<slug>.md`。
+/// 供 report/retro/review 三处渲染与 `finish`/`achieve` 输出共用，保证建议一致。
+pub fn docs_suggested_path(st: &GoalState, t: Option<&Task>, now: i64) -> String {
+    let (cat, slug) = match t {
+        Some(t) => {
+            let cat = match task_kind(t).as_str() {
+                "docs" => "guides",
+                "fix" | "bug" => "ops",
+                "refactor" | "perf" => "design",
+                _ => "design",
+            };
+            let slug = format!(
+                "{}-{}",
+                t.id.to_ascii_lowercase(),
+                t.title
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '-'
+                    })
+                    .collect::<String>()
+                    .trim_matches('-')
+                    .chars()
+                    .take(40)
+                    .collect::<String>()
+            );
+            (cat, slug.trim_end_matches('-').to_string())
+        }
+        None => ("audits", st.goal_id.to_ascii_lowercase()),
+    };
+    format!("docs/{cat}/{}-{slug}.md", today_slug(now))
+}
+
+/// 报告/复盘/审查三件套统一的「文档产物位置」段（渲染到 Markdown 尾部）。
+fn docs_placement_lines(is_task_level: bool, path: &str) -> String {
+    let mut out = String::new();
+    out.push_str("\n## 文档产物位置\n\n");
+    out.push_str(
+        "- 本件是过程性产物：留在会话目录 `.vibe-anchor/goal/sessions/<sid>/`，不进仓库。\n",
+    );
+    out.push_str(&format!(
+        "- 需要进仓库的结论/方案/审计：放 `{}`（`docs/<类别>/YYYY-MM-DD-<slug>.md`），{cat}，并在 `docs/README.md` 补一行索引。\n",
+        path,
+        cat = if is_task_level { "按任务类别选目录" } else { "目标级审计归 docs/audits" }
+    ));
+    out.push_str("- 禁止把文档平铺在 `docs/` 根；被取代的旧文档移到 `docs/archive/` 而不是原地改写。\n");
+    out
+}
+
 pub fn write_report(dir: &Path, st: &GoalState, now: i64) -> Result<PathBuf, String> {
     let p = goal_dir(dir).join("report.md");
     if let Some(parent) = p.parent() {
@@ -2790,6 +2855,8 @@ pub(crate) fn compact_prompt(st: &GoalState, now: i64) -> String {
             p.push_str(&format!("【预算将尽】仅剩 {left} 轮：优先收尾当前任务。\n"));
         }
     }
+    p.push_str(DOCS_CONVENTION_SHORT);
+    p.push('\n');
     p.push_str(
         "规则：一次把当前任务做到可交付并跑通 validate；证据写具体锚点（文件:行号/命令输出），尽量在回复里用 `<evidence criterion=\"N\" note=\"...\"/>` 标签直接记（0 次 CLI 调用）或一条 `vibe-goal evidence --criterion 1 \"…\" --criterion 2 \"…\"` 批量记；全部标准有证据后**一条 `vibe-goal finish`** 收尾（或 `vibe-goal achieve`；finish 自动补阶段/自动生成 review/跑满 validate 轮数）；无法推进则 `vibe-goal block \"原因\"`；详见 `vibe-goal help`。",
     );
@@ -2984,7 +3051,7 @@ fn continuation_prompt(st: &GoalState, now: i64) -> String {
     if st.turns_since_progress >= STALL_STRONG_TURNS {
         p.push_str(&format!(
             "【严重停滞】已连续 {} 轮无进展：本轮必须做出可验证的推进（改代码/跑命令/落证据），\
-否则请 block 或缩小任务范围；不要只输出计划或复述。\n",
+否则请 block 或缩小任务范围；不要只输出计划。\n",
             st.turns_since_progress
         ));
     }
@@ -2998,21 +3065,23 @@ fn continuation_prompt(st: &GoalState, now: i64) -> String {
         }
     }
     p.push_str(
-        "\n【全自动模式 · 完整推进】不要复述计划/询问/等确认；像完整团队一样把当前任务做到可交付：\n\
+        "\n【全自动模式 · 完整推进】不要复述计划/询问/等确认，把当前任务做到可交付：\n\
 调研（读代码/测试，不凭猜）→ 方案（改动点/边界）→ 实现（含错误处理与测试）→ 跑构建/测试 → 自审 → 交付。\n\
-质量要求：不能只改一半就 achieve、不能把「应该可以」当验证；有 validate 的任务 achieve 前必须真正通过（goal achieve 会同步再跑）；证据必须具体可复核（文件/行号/命令/真实输出，禁止 done/ok/完成）；验收标准不合理时用 `goal block \"原因\"` 说明。\n\
+质量要求：不能只改一半就 achieve、不能把「应该可以」当验证；validate 必须真正通过；证据要具体可复核（文件:行号/命令/输出，禁止 done/ok）；验收标准不合理用 `goal block` 说明。\n\
+文档：长期产物入 `docs/<类别>/`（plans/audits/design/ops/guides/notes/archive）并更新 `docs/README.md` 索引，不放 `docs/` 根。\n\
 【自审清单】（achieve 前逐项打勾，不要跳过）：\n\
-- [ ] 逐条对照上面的验收标准：每条都能指出对应的代码/文件/行号或命令输出，不能拿「测试绿了」代替第 2 条起的具体标准；\n\
+- [ ] 逐条对照验收标准：每条能指出对应代码/文件:行号或命令输出，不能用「测试绿了」代替具体标准；\n\
 - [ ] 回归检查：改动涉及的调用方/相邻功能/旧行为有没有被破坏（跑全量测试，而不只是新测试）；\n\
-- [ ] 边界与错误处理：空输入、多候选、失败/超时/并发（按任务相关度）是否覆盖并测过；\n\
-- [ ] 没有遗留 TODO / 临时调试输出 / 未验证的「应该可以」；\n\
-- [ ] 证据与标准一一对应，且每条都能让别人照着复核（文件:行号 / 命令 / 输出摘要）。\n\
-【省 token 规则】（每轮都会带上下文）：\n\
-- 不反复 Read 大图片/截图（几百 KB 的 PNG 每次进上下文都会反复付 cache_read）；优先用脚本断言 DOM/样式/文本代替截图对比；\n\
-- 大输出只看尾部/关键行（tail、grep 过滤）；不要 cat 整个大文件，先 grep/读片段再改；\n\
-- 同一文件不反复整篇读写；改完一次性跑全量测试；\n\
-- 上下文 tokens 超阈值（见下方上下文行）先落证据/achieve 再 `vibe-goal rotate`；证据写「文件:行号 + 命令 + 关键输出摘要」，不贴大段原文。\n\
-结束时（Stop hook 会自动把你带回下一轮，直到达成或预算耗尽）：\n\
+- [ ] 边界与错误处理：空输入/多候选/失败/超时/并发（按任务相关度）已覆盖并测过；\n\
+- [ ] 没有遗留 TODO / 调试输出 / 未验证的「应该可以」；\n\
+- [ ] 证据与标准一一对应，且每条都能让别人照着复核（文件:行号 / 命令 / 输出摘要）；\n\
+- [ ] 文档产物按落盘约定归位（类别目录 + 索引），没有新文件平铺在 `docs/` 根。\n\
+【省 token 规则】：\n\
+- 不反复 Read 大图片/截图（PNG 每次进上下文都会反复付 cache_read）；优先用脚本断言 DOM/样式/文本；\n\
+- 大输出只看尾部/关键行（tail、grep 过滤）；不要 cat 大文件，先 grep 再改；\n\
+- 同一文件不反复整篇读写；改完一次跑全量测试；\n\
+- 上下文超阈值（见下方上下文行）先落证据再 `vibe-goal rotate`；证据只写「文件:行号 + 命令 + 输出摘要」。\n\
+收尾（Stop hook 自动带回下一轮，直到达成或预算耗尽）：\n\
 1. 记证据尽量用 `<evidence criterion=\"N\" note=\"文件:行号/命令输出\"/>` 标签（Stop hook 自动写入，0 次 CLI 调用）或一条 `goal evidence --criterion 1 \"…\" --criterion 2 \"…\"` 批量记；\n\
 2. 收尾用**一条 `vibe-goal finish`**（自动跑满 validate 轮数/自动补剩余阶段含 review 产物/achieve 推进下一任务）；也可分开 `goal phase next --all` → `goal achieve`；\n\
 3. 无法推进：`vibe-goal block \"阻塞原因\"`；不要输出完成承诺，除非 status 已显示完成。\n",
@@ -4014,6 +4083,10 @@ fn cmd_achieve(dir: &Path, rest: &[String]) -> Result<i32, String> {
         st.cursor,
         st.tasks[active_task_index(&st).unwrap_or(0)].title
     );
+    println!(
+        "文档：结论若要进仓库，放 {} 并更新 docs/README.md 索引（过程性产物留在会话目录，禁止平铺 docs/ 根）",
+        docs_suggested_path(&st, st.tasks.iter().find(|t| t.id == done_id), now_secs())
+    );
     Ok(0)
 }
 
@@ -4206,6 +4279,10 @@ fn cmd_finish(dir: &Path, rest: &[String]) -> Result<i32, String> {
         "下一个任务：{} — {}",
         st.cursor,
         st.tasks[active_task_index(&st).unwrap_or(0)].title
+    );
+    println!(
+        "文档：结论若要进仓库，放 {} 并更新 docs/README.md 索引（过程性产物留在会话目录，禁止平铺 docs/ 根）",
+        docs_suggested_path(&st, st.tasks.iter().find(|t| t.id == done_id), now)
     );
     Ok(0)
 }
@@ -4744,8 +4821,9 @@ pub fn kickoff_if_pursuing_for(dir: &Path, session_id: &str) -> Option<String> {
     Some(format!(
         "【vibe-goal 立即开工】{handoff}开始干活。当前任务 {}：{}。直接读代码/改代码/跑命令，\
 不要复述计划、不要询问、不要等确认。完成一条验收标准就 `vibe-goal evidence --criterion N \"…\"`，\
-全部有证据后 `vibe-goal achieve`。",
-        t.id, t.title
+全部有证据后 `vibe-goal achieve`。{docs}",
+        t.id, t.title,
+        docs = DOCS_CONVENTION_SHORT.trim_end()
     ))
 }
 
@@ -5902,6 +5980,8 @@ pub fn render_review(st: &GoalState, t: &Task, dir: &Path, note: &str, now: i64)
         }
     }
     out.push_str("\n> 审查发现问题时不要 approve；修完再重新 `goal review`。\n");
+    let path = docs_suggested_path(st, Some(t), now);
+    out.push_str(&docs_placement_lines(true, &path));
     let _ = st;
     out
 }
@@ -6062,6 +6142,8 @@ pub fn render_retro(st: &GoalState, now: i64) -> String {
             out.push_str(&format!("- {k}：{v}\n"));
         }
     }
+    let path = docs_suggested_path(st, None, now);
+    out.push_str(&docs_placement_lines(false, &path));
     out
 }
 
@@ -8024,6 +8106,7 @@ allowed-tools: ["Bash(vibe-goal:*)", "Read", "Glob", "Grep", "Bash(git:*)", "Bas
        文档/小改 docs/chore+low（自动 light），重构用 refactor，纯审查用 review；自创阶段用 `--methodology custom --phases "a;;b"`）；
   4. 运行 `vibe-goal start`（自动 approve 并开始）；
   5. **立刻开始干第一个任务**（调研→方案→实现→编译→测试→自审→交付），不要只复述计划、不要等用户确认。Stop hook 会在每轮结束时自动把你带回循环。
+  6. **文档落盘**：过程性产物（report/retro/review/handoff/audit）留在 `.vibe-anchor/goal/sessions/<sid>/`，不进仓库；要进仓库的长期文档放 `docs/<类别>/YYYY-MM-DD-<slug>.md`（plans/audits/design/ops/guides/notes/archive），`docs/` 根只放 `docs/README.md` 索引，禁止平铺；每个新文档补一行索引，被取代的旧文档移到 `docs/archive/`。
 - **plan <目标>**：运行 `vibe-goal plan "<目标>"`，调研仓库后拆成 3~8 个任务并 `task-add`，最后 `goal status` 展示计划；全自动流程可直接 `goal start`。
 - **approve**：运行 `vibe-goal approve`（可选；`start` 会自动 approve draft）。
 - **start ...**：运行 `vibe-goal start --turns ... --tokens ... --minutes ...`（参数原样透传；无参数 = 不设上限）。**start 之后立刻开始干当前任务，不要只复述计划、不要问用户。** 验收门槛：validate 通过只自动记 #1（且需连续通过 2 轮），#2 及以后必须逐条 `goal evidence --criterion N`；`goal achieve` 会同步跑 validate，失败会被拒。
@@ -8409,6 +8492,9 @@ fn help_text() -> &'static str {
 上下文成本：state 记录最近一次请求的上下文 token 数（input+cache_creation+cache_read）与峰值；
   上下文 ≥150k tokens（GOAL_ROTATE_CONTEXT_TOKENS 可覆盖）或 transcript ≥40MiB 时续跑提示/status 给【上下文将满】，
   watchdog 自动 rotate 同样以此为条件（上下文越长每轮 cache_read 越贵）。
+文档落盘：过程性产物（report/retro/review/handoff/audit）留在 `.vibe-anchor/goal/sessions/<sid>/`；长期文档放
+  `docs/<类别>/YYYY-MM-DD-<slug>.md`（plans/audits/design/ops/guides/notes/archive），`docs/` 根只放 `docs/README.md`
+  索引，禁止平铺；每个新文档补一行索引，被取代的旧文档移到 `docs/archive/`（新增：agent 默认会把文档堆在 docs/ 根）。
 省 token：续跑提示带【省 token 规则】（不反复读大截图/图片、大输出只看尾部、先 grep 再精读、一次性跑全量测试、
   证据只写文件:行号+命令+输出摘要）；goal audit/report 增加效率指标（每证据/每完成任务 token、上下文峰值、去重记录数）。
 Token 成本控制（三层）：
@@ -9791,6 +9877,10 @@ mod tests {
         assert!(rv.contains("方法论：tdd；kind=fix risk=high → gate=strict"));
         assert!(rv.contains("当前阶段：review（3/3）"));
         assert!(rv.contains("[x] #1 c1") && rv.contains("[ ] #2 c2"));
+        // 审查记录也给出文档产物位置：过程性产物留会话目录，结论进仓库归 docs/ops（fix 类）
+        assert!(rv.contains("## 文档产物位置"), "{rv}");
+        assert!(rv.contains("docs/ops/") && rv.contains("docs/README.md"), "{rv}");
+        assert!(rv.contains(".vibe-anchor/goal/sessions"), "{rv}");
         // review 无 note 时列待填
         let rv2 = render_review(&st, &st.tasks[0], dir, "", 100);
         assert!(rv2.contains("（待填：approve / needs-change + 说明）"));
@@ -9806,6 +9896,9 @@ mod tests {
         assert!(rt.contains("## 方法论是否有效"));
         assert!(rt.contains("T1 用 tdd（gate=strict）"));
         assert!(rt.contains("## 过程统计"));
+        // 复盘同样给出文档产物位置（目标级归 docs/audits）
+        assert!(rt.contains("## 文档产物位置"), "{rt}");
+        assert!(rt.contains("docs/audits/"), "{rt}");
         assert!(rt.contains("validate-failed：1"));
         // 目标达成自动写 retro 后的 report：有「方法论与阶段」段 + 复盘已记录
         st.tasks[0].status = "achieved".into();
@@ -9822,6 +9915,24 @@ mod tests {
             "| T1 实现阶段门控 | fix/high | strict | tdd | ✓red → ✓green → ✓review | 有 |"
         ));
         assert!(rp.contains("复盘（retro）：已记录"));
+        // 收尾输出自带归档建议（T3：让 agent 不用再查约定就知道该放哪）
+        assert!(
+            rp.contains("## 文档产物位置") && rp.contains("docs/README.md"),
+            "交付报告应给出文档产物位置与索引要求"
+        );
+        // 交付报告尾部给出归档建议路径
+        assert!(rp.contains("## 文档产物位置"), "{rp}");
+        assert!(rp.contains("docs/audits/") && rp.contains("docs/README.md"), "{rp}");
+        // 建议路径按任务类别：docs 类任务归 guides，fix 类归 ops
+        let mut tk = task_with_criteria(2, 2);
+        tk.kind = "docs".into();
+        tk.title = "Document the thing".into();
+        let sp = docs_suggested_path(&st, Some(&tk), 100);
+        assert!(sp.starts_with("docs/guides/") && sp.ends_with(".md"), "{sp}");
+        assert!(sp.contains("-t1-document-the-thing"), "文件名应带任务 id 与 slug：{sp}");
+        tk.kind = "fix".into();
+        assert!(docs_suggested_path(&st, Some(&tk), 100).starts_with("docs/ops/"));
+        assert!(docs_suggested_path(&st, None, 100).starts_with("docs/audits/"));
         // handoff 带入方法论与阶段
         let h = render_handoff(&st, 300);
         assert!(
@@ -10457,6 +10568,11 @@ mod tests {
         ] {
             assert!(p.contains(needle), "紧凑提示缺少 `{needle}`：\n{p}");
         }
+        // 文档落盘约定：紧凑版也给，但不膨胀（仍 <900）
+        for needle in ["docs/<类别>/", "docs/README.md"] {
+            assert!(p.contains(needle), "紧凑提示缺少文档约定 `{needle}`：\n{p}");
+        }
+        assert!(p.chars().count() < 900, "加了文档约定后紧凑提示过长：{}", p.chars().count());
         // 不包含完整版才会有的长文（自审清单在 SessionStart 首轮给）
         assert!(!p.contains("【自审清单】"), "{p}");
         assert!(!p.contains("【省 token 规则】"), "{p}");
@@ -10890,12 +11006,24 @@ mod tests {
         ] {
             assert!(p.contains(needle), "续跑提示缺少关键指引 `{needle}`：{p}");
         }
+        // 文档落盘约定：完整版与 help 都要有
+        for needle in ["docs/<类别>/", "docs/README.md", "plans"] {
+            assert!(p.contains(needle), "续跑提示缺少文档约定 `{needle}`：{p}");
+        }
+        assert!(
+            p.contains("文档产物按落盘约定归位"),
+            "自审清单应要求文档归位：{p}"
+        );
         // help_text 说明新机制
         let h = help_text();
         assert!(h.contains("message.id 去重"), "help 应说明 token 去重");
         assert!(
             h.contains("上下文成本") && h.contains("GOAL_ROTATE_CONTEXT_TOKENS"),
             "help 应说明上下文阈值"
+        );
+        assert!(
+            h.contains("docs/<类别>/") && h.contains("docs/archive") && h.contains("禁止平铺"),
+            "help 应说明文档落盘约定"
         );
         assert!(h.contains("【省 token 规则】"), "help 应说明省 token 规则");
         // audit/report 效率指标字段齐全
@@ -12751,6 +12879,9 @@ mod tests {
             k.contains(".vibe-anchor/goal/sessions/aaaa-1111/handoff.md"),
             "{k}"
         );
+        // 开工提示也带走文档落盘约定（紧凑短语版），且不显著膨胀
+        assert!(k.contains("docs/<类别>/") && k.contains("docs/README.md"), "{k}");
+        assert!(k.chars().count() < 1200, "kickoff 过长：{}", k.chars().count());
         let kb = kickoff_if_pursuing_for(&dir, "bbbb-2222").unwrap();
         assert!(!kb.contains("sessions/aaaa-1111"), "{kb}");
         let _ = std::fs::remove_dir_all(&dir);

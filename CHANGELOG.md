@@ -7,7 +7,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
-- Multi-CLI isolation analysis: the session-isolation chain is documented end to end and compared against Codex CLI (same Stop/SessionStart payload shape, verified on 0.153.4), Gemini CLI, Qwen Code, OpenCode and Cursor CLI/Aider. The plan is protocol-family based (Codex/Qwen reusable, Gemini translated, OpenCode plugin shim, no-hook CLIs stay tmux-level) rather than one adapter per tool. See [vibe-anchor docs/session-isolation.md](https://github.com/vibe-coding-labs/vibe-anchor/blob/main/docs/session-isolation.md).
+- Multi-CLI isolation analysis: the session-isolation chain is documented end to end and compared against Codex CLI (same Stop/SessionStart payload shape, verified on 0.153.4), Gemini CLI, Qwen Code, OpenCode and Cursor CLI/Aider. The plan is protocol-family based (Codex/Qwen reusable, Gemini translated, OpenCode plugin shim, no-hook CLIs stay tmux-level) rather than one adapter per tool. See [vibe-anchor docs/audits/2026-12-29-session-isolation.md](https://github.com/vibe-coding-labs/vibe-anchor/blob/main/docs/audits/2026-12-29-session-isolation.md).
 
 
 - Initial extraction from `vibe-anchor` as a standalone `vibe-goal` binary and

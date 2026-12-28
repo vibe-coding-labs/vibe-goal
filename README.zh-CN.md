@@ -22,7 +22,7 @@
 
 ### 其他 AI CLI
 
-目前 `install` 只为 Claude Code 接线（写 `~/.claude/settings.json`）。隔离模型本身与 CLI 无关：会话身份优先取 hook payload 的 `session_id`，其次取 `CLAUDE_CODE_SESSION_ID`，所有状态文件都按规范化后的会话 ID 归档。Codex CLI 的 `$CODEX_HOME/hooks.json` 使用同构的 Stop/SessionStart payload（已用 Codex CLI 0.153.4 实测：`decision:"block"` 能续跑、SessionStart 的 `additionalContext` 能进模型上下文、`codex resume` 保持同一会话 ID），所以 Codex 支持是「写 install 目标 + hook 信任」的步骤，不是重写；Gemini CLI 与 Qwen Code 需要翻译响应字段，OpenCode 需要插件 shim。逐环审计链路、对比表与按协议族的适配方案见 [vibe-anchor 的 docs/session-isolation.md](https://github.com/vibe-coding-labs/vibe-anchor/blob/main/docs/session-isolation.md)。
+目前 `install` 只为 Claude Code 接线（写 `~/.claude/settings.json`）。隔离模型本身与 CLI 无关：会话身份优先取 hook payload 的 `session_id`，其次取 `CLAUDE_CODE_SESSION_ID`，所有状态文件都按规范化后的会话 ID 归档。Codex CLI 的 `$CODEX_HOME/hooks.json` 使用同构的 Stop/SessionStart payload（已用 Codex CLI 0.153.4 实测：`decision:"block"` 能续跑、SessionStart 的 `additionalContext` 能进模型上下文、`codex resume` 保持同一会话 ID），所以 Codex 支持是「写 install 目标 + hook 信任」的步骤，不是重写；Gemini CLI 与 Qwen Code 需要翻译响应字段，OpenCode 需要插件 shim。逐环审计链路、对比表与按协议族的适配方案见 [vibe-anchor 的 docs/audits/2026-12-29-session-isolation.md](https://github.com/vibe-coding-labs/vibe-anchor/blob/main/docs/audits/2026-12-29-session-isolation.md)。
 
 ## 安装
 
