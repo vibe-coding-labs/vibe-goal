@@ -20,6 +20,10 @@ The workspace is split into two repositories with clear responsibilities:
 
 State lives in the project directory under `.vibe-anchor/goal/sessions/<session_id>/` (`state.json`, `handoff.md`, `archive/`, `report.md`, `retro.md`, `review-<task>.md`, ...). Each Claude Code session has its own state tree, so multiple sessions in the same project never read, write or drive each other's goal. Both tools share these files without a database or daemon.
 
+### Other AI CLIs
+
+Hooks are wired for Claude Code today (`install` writes `~/.claude/settings.json`). The isolation model itself is CLI-agnostic: session identity comes from the hook payload first (`session_id`), then from `CLAUDE_CODE_SESSION_ID`, and every state file is keyed by that normalized id. Codex CLI's `$CODEX_HOME/hooks.json` uses the same Stop/SessionStart payload shape (verified against Codex CLI 0.153.4: `decision: "block"` continues the turn, `SessionStart` `additionalContext` reaches the model, `codex resume` keeps the same session id), so Codex support is an install-target and hook-trust step rather than a rewrite; Gemini CLI and Qwen Code need their response fields translated, and OpenCode needs a plugin shim. The full audited chain, the comparison table and the per-family adaptation plan live in [vibe-anchor docs/session-isolation.md](https://github.com/vibe-coding-labs/vibe-anchor/blob/main/docs/session-isolation.md).
+
 ## Install
 
 ### One-prompt install for Claude
