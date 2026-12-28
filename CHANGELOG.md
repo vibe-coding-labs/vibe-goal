@@ -16,6 +16,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `vibe-goal install` / `uninstall`: installs the `/vibe-goal` slash command,
   Stop and SessionStart hooks in `~/.claude/settings.json`, and the
   `vibe-goal-watchdog` systemd user timer.
-- Bridge subcommands for `vibe-anchor`: `kickoff --dir D`,
-  `human-attach --dir D --session S [--dry-run]`, `human-detach --dir D`.
+- Bridge subcommands for `vibe-anchor`: `kickoff --dir D --session S
+  [--session-id ID]`, `human-attach --dir D --session S [--session-id ID]
+  [--pid P] [--dry-run]`, `human-detach --dir D --session S [--session-id ID]
+  [--pid P]`.
+- Per-session goal state under `.vibe-anchor/goal/sessions/<session_id>/`
+  (`state.json`, `handoff.md`, `archive/`, `report.md`, `retro.md`,
+  `review-<task>.md`); global `--session-id` on every subcommand, session
+  identity from `CLAUDE_CODE_SESSION_ID` or the hook JSON `session_id`.
+- End-to-end test proving two sessions in the same project stay isolated under
+  concurrent evidence, state updates and Stop hooks.
+
+### Fixed
+
+- Same-project Claude Code sessions no longer share one goal state: hooks
+  (`hook`, `session-start`), CLI commands, `clear`, `rotate`, `kickoff`,
+  `human-attach`, `human-detach` and `watchdog` now read/write/drive only the
+  target session, and refuse ambiguous or mismatched cross-session targets.
+  `watchdog` handles multiple sessions in the same directory independently
+  (deduplicated by `(dir, session_id)`).
+- Legacy single-file `.vibe-anchor/goal/state.json` is migrated once into the
+  owning session's directory instead of being shared by every session.
 - `install.sh` (source/release modes with `VIBE_GOAL_*` options) and CI.

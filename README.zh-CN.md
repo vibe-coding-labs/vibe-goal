@@ -7,7 +7,7 @@
 
 [English](README.md)
 
-`vibe-goal` 是从 [vibe-anchor](https://github.com/vibe-coding-labs/vibe-anchor/) 拆分出来的 goal 引擎，独立仓库、独立二进制维护；`vibe-anchor goal ...` 会委托给它，两者共用同一套项目级状态目录（`.vibe-anchor/goal/`）。
+`vibe-goal` 是从 [vibe-anchor](https://github.com/vibe-coding-labs/vibe-anchor/) 拆分出来的 goal 引擎，独立仓库、独立二进制维护；`vibe-anchor goal ...` 会委托给它，两者共用同一套项目级状态根目录（`.vibe-anchor/goal/`），并按 Claude Code 会话在 `sessions/<session_id>/` 下各自隔离。
 
 ## 为什么拆成两个仓库
 
@@ -16,9 +16,9 @@
 - **vibe-anchor** —— tmux 会话锚定、attach/detach、registry、TUI、截图、`ensure` 定时器；不再内置 goal 引擎。
 - **vibe-goal** —— goal 引擎：plan → 任务 → 阶段 → 预算 → 证据门禁 → validate 轮数 → Stop hook 续跑 → rotate/handoff → watchdog。
 
-`vibe-anchor` 通过薄子进程桥提供 `vibe-anchor goal ...`；找不到 `vibe-goal` 二进制时打印安装提示。直接运行 hook（`vibe-goal hook`、`vibe-goal session-start`、`vibe-goal human-detach --dir ...`）或 watchdog 不需要 `vibe-anchor`。
+`vibe-anchor` 通过薄子进程桥提供 `vibe-anchor goal ...`；找不到 `vibe-goal` 二进制时打印安装提示。直接运行 hook（`vibe-goal hook`、`vibe-goal session-start`、`vibe-goal human-detach --dir ... --session ...`）或 watchdog 不需要 `vibe-anchor`。
 
-状态保存在项目目录里（`.vibe-anchor/goal/state.json`，以及 handoff/archive/report/audit/retro 等产物），两个工具读写同一份 goal，不依赖数据库或常驻进程。
+状态保存在项目目录的 `.vibe-anchor/goal/sessions/<session_id>/` 下（`state.json`、`handoff.md`、`archive/`、`report.md`、`retro.md`、`review-<task>.md` 等）。每个 Claude Code 会话拥有独立状态树，同一项目里的多个会话互不读写、互不驱动对方的 goal；两个工具共用这些文件，不依赖数据库或常驻进程。
 
 ## 安装
 
@@ -74,8 +74,8 @@ vibe-goal finish
 
 - `start` 会自动 approve draft goal，并用最新 transcript 定预算基线。
 - `pause` / `resume`（可加 `--dir D`）暂停自动续跑；`extend` 追加预算。
-- `abandon` 以 `unmet` 结束；`clear` 清除当前目录的 goal 状态。
-- goal 达成（`achieved`）时自动生成交付报告（`.vibe-anchor/goal/report.md`）与复盘（`retro.md`）；`goal report [--print]` 可随时重生成。
+- `abandon` 以 `unmet` 结束；`clear` 只清除当前目录当前会话的 goal 状态。
+- goal 达成（`achieved`）时自动生成交付报告（`.vibe-anchor/goal/sessions/<session_id>/report.md`）与复盘（`retro.md`）；`goal report [--print]` 可随时重生成。
 
 ## 预算
 
@@ -116,13 +116,13 @@ vibe-goal finish
 
 ## 上下文 rotate 与 handoff
 
-上下文 ≥ 150k tokens（`GOAL_ROTATE_CONTEXT_TOKENS` 可覆盖）或 transcript ≥ 40 MiB 时，续跑提示与 status 会给出【上下文将满】。`goal rotate` 会把旧 transcript 归档到 `.vibe-anchor/goal/archive/`，写 `.vibe-anchor/goal/handoff.md`（目标 / 当前任务 / 验收标准 / 证据 / 下一步），清空 transcript 基线，然后用干净上下文重建托管 tmux 会话（`--va-fresh`，不带 `--continue`）。新会话的 SessionStart/Stop 提示以【先读交接记录】开头并指向 `handoff.md`。有人连接或会话处于 `hold` 模式时拒绝 rotate。
+上下文 ≥ 150k tokens（`GOAL_ROTATE_CONTEXT_TOKENS` 可覆盖）或 transcript ≥ 40 MiB 时，续跑提示与 status 会给出【上下文将满】。`goal rotate` 会把旧 transcript 归档到 `.vibe-anchor/goal/sessions/<session_id>/archive/`，写 `.vibe-anchor/goal/sessions/<session_id>/handoff.md`（目标 / 当前任务 / 验收标准 / 证据 / 下一步），清空 transcript 基线，然后用干净上下文重建托管 tmux 会话（`--va-fresh`，不带 `--continue`）。rotate 按 `--session-id`、tmux 会话绑定或调用进程的 `/proc` 会话定位目标；显式 `--session-id` 找不到时直接拒绝，不会回退到其它会话。新会话的 SessionStart/Stop 提示以【先读交接记录】开头并指向 `handoff.md`。有人连接或会话处于 `hold` 模式时拒绝 rotate。
 
 ## watchdog 兜底
 
 `goal watchdog [--loop] [--auto] [--all] [--once] [--iterations N] [--stall-secs N]`：
 
-- 默认只处理当前项目；`--all` 扫描所有 registry 项目（systemd 定时器使用 `--once --auto --all`）。
+- 默认只处理当前项目；`--all` 扫描所有 registry 项目（systemd 定时器使用 `--once --auto --all`）。同一目录下的多个会话按 `(dir, session_id)` 去重并各自独立处理（各自在自己的 tmux pane 里 nudge / rotate），JSON 输出条目同时带 `session` 与 `session_id`。
 - `dead` / `missing` → 报告（`--auto` 自动重建）；`idle` 超过停滞阈值 → 投递续跑提示；`waiting` → `needs-human`。
 - `--auto` 重建死会话、对 transcript 超阈值的空闲会话自动 rotate，并把非 ok 条目写入 `~/.local/state/vibe-goal/goal-watchdog.log`。
 - API retrying 状态（503 / retrying）不投递、不打断、不 rotate。投递按 digest 去重并退避；连续无进展 nudge 达到上限会自动暂停 goal（`paused_by=nudge-stalled`）。
@@ -139,22 +139,41 @@ vibe-goal finish
 
 与 vibe-anchor 的配合：
 
-- `vibe-anchor start --no-attach` 在该目录有 pursuing goal 时通过 `vibe-goal kickoff` 投递一条短「立即开工」指令。
-- `vc attach` 会暂停该目录 pursuing 的 goal（`paused_by=human-attached`）；tmux `client-detached` hook 在最后一个客户端离开后调用 `vibe-goal human-detach --dir <目录>` 恢复。
+- `vibe-anchor start --no-attach` 在该会话有 pursuing goal 时通过 `vibe-goal kickoff --dir <目录> --session <tmux> --session-id <claude-session-id>` 投递一条短「立即开工」指令。
+- `vibe-anchor attach` 只暂停该会话 pursuing 的 goal（`paused_by=human-attached`，`vibe-goal human-attach --dir <目录> --session <tmux> --session-id <claude-session-id> --pid <pane-pid>`）；tmux `client-detached` hook 在最后一个客户端离开后调用 `vibe-goal human-detach --dir <目录> --session <tmux> --pid <pane-pid>` 恢复。未带 `--session` 的旧 `client-detached` hook 会被 `vibe-anchor doctor` 报告，并在下次 attach 或 `vibe-anchor doctor --fix` 时自动升级。
 - `vibe-anchor goal <args>` 在当前目录执行 `vibe-goal <args>`。
 
 ## 文件与状态
 
 | 路径 | 用途 |
 | --- | --- |
-| `.vibe-anchor/goal/state.json` | goal 状态（项目根各一份；`.vibe-anchor/.gitignore` 忽略 `*`） |
-| `.vibe-anchor/goal/handoff.md` | rotate 交接记录 |
-| `.vibe-anchor/goal/archive/` | 归档的旧 transcript |
-| `.vibe-anchor/goal/report.md`、`audit.json`、`retro.md`、`review-<task>.md` | 交付产物 |
+| `.vibe-anchor/goal/sessions/<session_id>/state.json` | goal 状态（每个 Claude Code 会话一份；`.vibe-anchor/.gitignore` 忽略 `*`） |
+| `.vibe-anchor/goal/sessions/<session_id>/handoff.md` | rotate 交接记录 |
+| `.vibe-anchor/goal/sessions/<session_id>/archive/` | 归档的旧 transcript |
+| `.vibe-anchor/goal/sessions/<session_id>/report.md`、`retro.md`、`review-<task>.md` | 交付产物 |
+| `.vibe-anchor/goal/audit.json` | 机器级审计汇总 |
 | `~/.local/state/vibe-goal/goal-watchdog.log` | watchdog 日志 |
 | `~/.local/state/vibe-anchor/events.log` | 共享事件日志（JSON Lines） |
 
 state 读写持 `state.lock`（flock），锁内读-改-写；慢 validate 在锁外跑、锁内合并；产物用唯一临时文件 + 原子 rename。项目隔离：子目录会归到最近的项目根，向上查找不越过 `.git` 边界。
+
+### 会话隔离布局
+
+```text
+.vibe-anchor/goal/
+  sessions/
+    <session_id>/
+      state.json        # 该 Claude Code 会话的 goal 状态
+      handoff.md        # rotate 交接
+      archive/          # 归档的旧 transcript
+      report.md / retro.md / review-<task>.md
+  audit.json            # 机器级审计汇总
+```
+
+- 会话 ID 来源：全局 `--session-id <id>` 参数（所有子命令都接受）、`hook`/桥接命令的 `--session-id`、环境变量 `CLAUDE_CODE_SESSION_ID`，或 Claude Code hook JSON 输入里的 `session_id`（`hook` / `session-start`）。
+- 同一会话的所有写入由 `sessions/<session_id>/` 下的 `state.lock`（flock）串行化；两个会话并发写入不会互相交错或覆盖对方的证据、任务与预算。
+- 旧版本遗留的单份 `.vibe-anchor/goal/state.json` 在首次访问时按归属一次性迁移到对应会话的 `sessions/<session_id>/`，之后不再使用根目录文件。
+- `watchdog`、`kickoff`、`human-attach`、`human-detach`、`rotate` 按显式 `--session-id` / `--session` / `--pid` 定位目标会话，同一项目存在多个会话时对歧义或错配目标直接拒绝。
 
 ## 开发
 

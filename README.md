@@ -7,7 +7,7 @@
 
 [简体中文](README.zh-CN.md)
 
-`vibe-goal` is the goal engine extracted from [vibe-anchor](https://github.com/vibe-coding-labs/vibe-anchor/). It is maintained as its own repository and binary; `vibe-anchor goal ...` delegates to it, and both tools share the same per-project state directory (`.vibe-anchor/goal/`).
+`vibe-goal` is the goal engine extracted from [vibe-anchor](https://github.com/vibe-coding-labs/vibe-anchor/). It is maintained as its own repository and binary; `vibe-anchor goal ...` delegates to it, and both tools share the same per-project state root (`.vibe-anchor/goal/`), with one isolated state tree per Claude Code session under `sessions/<session_id>/`.
 
 ## Why a separate repository
 
@@ -16,9 +16,9 @@ The workspace is split into two repositories with clear responsibilities:
 - **vibe-anchor** — tmux session anchoring, attach/detach, registry, TUI, screenshots, `ensure` timer. It does not embed the goal engine anymore.
 - **vibe-goal** — the goal engine: plan → tasks → phases → budgets → evidence gates → validate rounds → Stop hook continuation → rotate/handoff → watchdog.
 
-`vibe-anchor` exposes `vibe-anchor goal ...` as a thin subprocess bridge to `vibe-goal`; if the `vibe-goal` binary is missing it prints an install hint. Running the hooks (`vibe-goal hook`, `vibe-goal session-start`, `vibe-goal human-detach --dir ...`) or the watchdog directly works without `vibe-anchor`.
+`vibe-anchor` exposes `vibe-anchor goal ...` as a thin subprocess bridge to `vibe-goal`; if the `vibe-goal` binary is missing it prints an install hint. Running the hooks (`vibe-goal hook`, `vibe-goal session-start`, `vibe-goal human-detach --dir ... --session ...`) or the watchdog directly works without `vibe-anchor`.
 
-State lives in the project directory (`.vibe-anchor/goal/state.json`, handoff/archive/report/audit/retro files) so both tools read and write the same goal without a database or daemon.
+State lives in the project directory under `.vibe-anchor/goal/sessions/<session_id>/` (`state.json`, `handoff.md`, `archive/`, `report.md`, `retro.md`, `review-<task>.md`, ...). Each Claude Code session has its own state tree, so multiple sessions in the same project never read, write or drive each other's goal. Both tools share these files without a database or daemon.
 
 ## Install
 
@@ -74,8 +74,8 @@ When invoked through the bridge the same commands are available as `vibe-anchor 
 
 - `start` auto-approves a draft goal and writes a baseline from the latest transcript.
 - `pause` / `resume` (optionally with `--dir D`) pause automatic continuation; `extend` raises the budget.
-- `abandon` ends a goal as `unmet`; `clear` removes the state for the current directory.
-- On `achieved`, a delivery report (`.vibe-anchor/goal/report.md`) and a retro (`retro.md`) are generated; `goal report [--print]` regenerates it anytime.
+- `abandon` ends a goal as `unmet`; `clear` removes the state for the current directory and current session only.
+- On `achieved`, a delivery report (`.vibe-anchor/goal/sessions/<session_id>/report.md`) and a retro (`retro.md`) are generated; `goal report [--print]` regenerates it anytime.
 
 ## Budgets
 
@@ -116,13 +116,13 @@ Any axis exhausted → `budget-limited`; `goal extend` adds budget and re-evalua
 
 ## Context rotate and handoff
 
-When context ≥ 150k tokens (`GOAL_ROTATE_CONTEXT_TOKENS` overrides) or the transcript ≥ 40 MiB, prompts and status show 【上下文将满】. `goal rotate` archives the old transcript to `.vibe-anchor/goal/archive/`, writes `.vibe-anchor/goal/handoff.md` (goal / current task / criteria / evidence / next steps), clears the transcript baseline, then rebuilds the managed tmux session with a clean context (`--va-fresh`, no `--continue`). The new session's SessionStart/Stop prompt starts with 【先读交接记录】 and points to `handoff.md`. Rotate is refused while a client is attached or the session is in `hold` mode.
+When context ≥ 150k tokens (`GOAL_ROTATE_CONTEXT_TOKENS` overrides) or the transcript ≥ 40 MiB, prompts and status show 【上下文将满】. `goal rotate` archives the old transcript to `.vibe-anchor/goal/sessions/<session_id>/archive/`, writes `.vibe-anchor/goal/sessions/<session_id>/handoff.md` (goal / current task / criteria / evidence / next steps), clears the transcript baseline, then rebuilds the managed tmux session with a clean context (`--va-fresh`, no `--continue`). Rotate locates the session by `--session-id`, by tmux session binding, or by the calling `/proc` session; an explicit `--session-id` that does not exist is refused instead of falling back to another session. The new session's SessionStart/Stop prompt starts with 【先读交接记录】 and points to `handoff.md`. Rotate is refused while a client is attached or the session is in `hold` mode.
 
 ## Watchdog
 
 `goal watchdog [--loop] [--auto] [--all] [--once] [--iterations N] [--stall-secs N]`:
 
-- Defaults to the current project; `--all` scans every registered project (the systemd timer uses `--once --auto --all`).
+- Defaults to the current project; `--all` scans every registered project (the systemd timer uses `--once --auto --all`). Multiple sessions in the same directory are handled independently (deduplicated by `(dir, session_id)`, each nudged/rotated in its own tmux pane); JSON output entries carry both `session` and `session_id`.
 - `dead` / `missing` → report (or rebuild with `--auto`), `idle` past the stall threshold → deliver a continuation prompt, `waiting` → `needs-human`.
 - `--auto` rebuilds dead sessions, auto-rotates idle sessions whose transcript exceeded the rotate threshold, and writes non-ok entries to `~/.local/state/vibe-goal/goal-watchdog.log`.
 - Retrying API states (503 / retrying) are never nudged, interrupted or rotated. Delivery is deduplicated by digest with backoff; repeated no-progress nudges auto-pause the goal (`paused_by=nudge-stalled`).
@@ -139,22 +139,41 @@ When context ≥ 150k tokens (`GOAL_ROTATE_CONTEXT_TOKENS` overrides) or the tra
 
 With vibe-anchor:
 
-- `vibe-anchor start --no-attach` injects a short 「立即开工」 prompt when a pursuing goal exists (via `vibe-goal kickoff`).
-- `vc attach` pauses the directory's pursuing goal (`paused_by=human-attached`); the tmux `client-detached` hook calls `vibe-goal human-detach --dir <dir>` to resume it after the last client leaves.
+- `vibe-anchor start --no-attach` injects a short 「立即开工」 prompt into that session when its pursuing goal exists (via `vibe-goal kickoff --dir <dir> --session <tmux> --session-id <claude-session-id>`).
+- `vibe-anchor attach` pauses that session's pursuing goal (`paused_by=human-attached`, `vibe-goal human-attach --dir <dir> --session <tmux> --session-id <claude-session-id> --pid <pane-pid>`); the tmux `client-detached` hook calls `vibe-goal human-detach --dir <dir> --session <tmux> --pid <pane-pid>` to resume it after the last client leaves. Stale `client-detached` hooks that do not pass `--session` are reported by `vibe-anchor doctor` and upgraded on the next attach or `vibe-anchor doctor --fix`.
 - `vibe-anchor goal <args>` executes `vibe-goal <args>` in the current directory.
 
 ## Files and state
 
 | Path | Purpose |
 | --- | --- |
-| `.vibe-anchor/goal/state.json` | goal state (per project root; `.vibe-anchor/.gitignore` ignores `*`) |
-| `.vibe-anchor/goal/handoff.md` | rotate handoff record |
-| `.vibe-anchor/goal/archive/` | archived old transcripts |
-| `.vibe-anchor/goal/report.md`, `audit.json`, `retro.md`, `review-<task>.md` | deliverables |
+| `.vibe-anchor/goal/sessions/<session_id>/state.json` | goal state, one per Claude Code session (`.vibe-anchor/.gitignore` ignores `*`) |
+| `.vibe-anchor/goal/sessions/<session_id>/handoff.md` | rotate handoff record |
+| `.vibe-anchor/goal/sessions/<session_id>/archive/` | archived old transcripts |
+| `.vibe-anchor/goal/sessions/<session_id>/report.md`, `retro.md`, `review-<task>.md`, `audit.json` | deliverables |
+| `.vibe-anchor/goal/audit.json` | machine-level audit summary |
 | `~/.local/state/vibe-goal/goal-watchdog.log` | watchdog log |
 | `~/.local/state/vibe-anchor/events.log` | shared event log (JSON Lines) |
 
 State reads/writes hold `state.lock` (flock) with read-modify-write inside the lock; slow validate runs outside the lock and merges inside; artifacts use unique temp files + atomic rename. Project isolation: subdirectories redirect to the nearest project root, upward lookup stops at the `.git` boundary.
+
+### Session isolation layout
+
+```text
+.vibe-anchor/goal/
+  sessions/
+    <session_id>/
+      state.json        # goal state for this Claude Code session
+      handoff.md        # rotate handoff
+      archive/          # archived transcripts
+      report.md / retro.md / review-<task>.md
+  audit.json            # machine-level audit summary
+```
+
+- The session id comes from the global `--session-id <id>` flag (accepted by every subcommand), `--session-id` on hook/bridge commands, the `CLAUDE_CODE_SESSION_ID` environment variable, or the `session_id` field of the Claude Code hook JSON input (`hook` / `session-start`).
+- All writes for a session are serialized by that session's `state.lock` (flock) under `sessions/<session_id>/`; two sessions writing concurrently never interleave or overwrite each other's evidence, tasks or budgets.
+- A legacy single-file `.vibe-anchor/goal/state.json` from older versions is migrated once into `sessions/<session_id>/` of the session that owns it on first access; the root file is then no longer used.
+- `watchdog`, `kickoff`, `human-attach`, `human-detach` and `rotate` resolve the target session by explicit `--session-id` / `--session` / `--pid`, and refuse ambiguous or mismatched targets when several sessions exist in the same project.
 
 ## Development
 
