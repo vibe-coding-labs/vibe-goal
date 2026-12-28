@@ -1,0 +1,449 @@
+//! 启动脚本生成：把「在目录 dir 里用 launcher 起一个 Claude Code」固化成一个
+//! 0600 的 sh 脚本，由 tmux pane 执行。重新 `restart` 时复用同一脚本。
+//!
+//! 关键点：
+//! - 清掉当前 Claude 会话注进去的 CLAUDE* / TMUX* 变量，避免子会话互相污染；
+//! - PATH 前置 ~/.local/bin，保证 `cc-opencode` 这类快捷启动器在非登录 shell 里也能找到；
+//! - 强制 UTF-8 locale（tmux server 环境里可能没有），否则中文界面/输入会出问题。
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use crate::config::Config;
+use crate::util::{home_dir, sh_quote};
+
+/// Stop hook 被 block 后自动续跑的最大连续次数（Claude Code 默认只有 3，必须提高）。
+pub const BLOCK_CAP_ENV: &str = "CLAUDE_CODE_STOP_HOOK_BLOCK_CAP";
+pub const DEFAULT_BLOCK_CAP: &str = "1000";
+
+/// 子进程里应清理的、由外层 Claude Code / tmux 注入的变量。
+pub const STRIP_ENV: &[&str] = &[
+    "TMUX",
+    "TMUX_PANE",
+    "CLAUDECODE",
+    "AI_AGENT",
+    "CLAUDE_PID",
+    "CLAUDE_EFFORT",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_CHILD_NOTES_DIR",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_PERSONS_COREDUMP_FILTER",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_MAX_RETRIES",
+    "CLAUDE_CODE_RETRY_WATCHDOG",
+];
+
+/// 该目录在 Claude 的 ~/.claude/projects 下是否已有对话记录（用于决定能不能 --continue）。
+pub fn has_continue_target(dir: &str) -> bool {
+    has_continue_target_in(dir, &home_dir())
+}
+
+/// 同上，显式指定 HOME（便于单测不改进程环境）。
+pub fn has_continue_target_in(dir: &str, home: &str) -> bool {
+    let slug = dir.replace('/', "-");
+    let p = PathBuf::from(home)
+        .join(".claude")
+        .join("projects")
+        .join(slug);
+    match std::fs::read_dir(&p) {
+        Ok(rd) => rd
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().ends_with(".jsonl")),
+        Err(_) => false,
+    }
+}
+
+pub fn state_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("VIBE_ANCHOR_STATE_DIR") {
+        if !d.trim().is_empty() {
+            return PathBuf::from(d);
+        }
+    }
+    let base = std::env::var("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(home_dir()).join(".local/state"));
+    base.join("vibe-anchor")
+}
+
+/// vibe-goal 自己的状态目录（watchdog 日志等）：`VIBE_GOAL_STATE_DIR` > `XDG_STATE_HOME/vibe-goal` > `~/.local/state/vibe-goal`。
+/// 注意 registry/events/启动脚本仍与 vibe-anchor 共用 `state_dir()`（`~/.local/state/vibe-anchor`），
+/// 这样 rotate 才能找到并重建 vibe-anchor 创建的托管会话。
+pub fn goal_state_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("VIBE_GOAL_STATE_DIR") {
+        if !d.trim().is_empty() {
+            return PathBuf::from(d);
+        }
+    }
+    let base = std::env::var("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(home_dir()).join(".local/state"));
+    base.join("vibe-goal")
+}
+
+pub fn run_script_path(session: &str) -> PathBuf {
+    state_dir().join("run").join(format!("{session}.sh"))
+}
+
+/// 计算传给 pane 的 PATH：前置用户 bin 目录，再拼上当前 PATH 与常用兜底。
+pub fn anchored_path() -> String {
+    let home = home_dir();
+    let mut parts: Vec<String> = vec![
+        format!("{home}/.local/bin"),
+        format!("{home}/bin"),
+        format!("{home}/.cargo/bin"),
+    ];
+    if let Ok(p) = std::env::var("PATH") {
+        for seg in p.split(':') {
+            if !seg.is_empty() && !parts.iter().any(|x| x == seg) {
+                parts.push(seg.to_string());
+            }
+        }
+    }
+    for seg in ["/usr/local/bin", "/usr/bin", "/bin"] {
+        if !parts.iter().any(|x| x == seg) {
+            parts.push(seg.to_string());
+        }
+    }
+    parts.join(":")
+}
+
+/// 选一个存在的 UTF-8 locale：优先用户环境里的，其次已知可用的。
+pub fn anchored_lang() -> String {
+    let cur = std::env::var("LANG").unwrap_or_default();
+    let cur_lower = cur.to_lowercase();
+    if cur_lower.contains("utf-8") || cur_lower.contains("utf8") {
+        return cur;
+    }
+    for cand in ["en_US.utf8", "en_US.UTF-8", "C.UTF-8"] {
+        // 用 setlocale 是否存在来粗判（glibc 名称 C.UTF-8/en_US.utf8 均可用）
+        let ok = std::process::Command::new("locale")
+            .arg("-a")
+            .output()
+            .map(|o| {
+                let s = String::from_utf8_lossy(&o.stdout).to_lowercase();
+                let needle = cand.to_lowercase().replace('-', "");
+                s.lines()
+                    .any(|l| l.trim().to_lowercase().replace('-', "") == needle)
+            })
+            .unwrap_or(false);
+        if ok {
+            return cand.into();
+        }
+    }
+    "C.UTF-8".into()
+}
+
+/// 启动器是否 Claude Code 家族（claude / cc-* 包装器）：续跑用 --continue，且无历史时不能加。
+pub fn is_claude_family(launcher_name: &str, launcher_cmd: &str) -> bool {
+    let b = |s: &str| s.rsplit('/').next().unwrap_or(s).to_string();
+    let n = format!("{} {}", b(launcher_name), b(launcher_cmd));
+    n.split_whitespace()
+        .any(|w| w == "claude" || w.starts_with("cc-"))
+}
+
+/// 按启动器名/命令给出续跑参数（委托 config::resume_args_for，命令路径优先取 basename）。
+pub fn resume_args_for_launcher(
+    launcher_name: &str,
+    launcher_cmd: &str,
+) -> &'static [&'static str] {
+    let a = cfg_resume_args(launcher_name);
+    if !a.is_empty() {
+        return a;
+    }
+    cfg_resume_args(launcher_cmd)
+}
+
+fn cfg_resume_args(name: &str) -> &'static [&'static str] {
+    crate::config::resume_args_for(name)
+}
+
+/// 纯函数：是否给这个启动器注入 CLAUDE_CODE_AUTO_COMPACT_WINDOW。
+/// 只对 Claude Code 家族（claude / cc-*）有意义；codex/opencode/自定义脚本不注入。
+pub fn should_inject_auto_compact(launcher_name: &str, launcher_cmd: &str, window: u64) -> bool {
+    window > 0 && is_claude_family(launcher_name, launcher_cmd)
+}
+
+/// 纯函数：本轮启动脚本是否要输出 `CLAUDE_CODE_AUTO_COMPACT_WINDOW` 及其值。
+/// `env_has` 表示 [env] 表里是否已显式配置（或当前环境已有该变量）。
+pub fn auto_compact_export(window: u64, env_has: bool) -> Option<u64> {
+    if window == 0 || env_has {
+        None
+    } else {
+        Some(window)
+    }
+}
+
+/// 生成启动脚本内容。
+pub fn render_script(
+    cfg: &Config,
+    session: &str,
+    dir: &str,
+    launcher_name: &str,
+    launcher_cmd: &str,
+    extra_args: &[String],
+) -> String {
+    // 续跑参数在最前（与启动器自身默认参数不冲突）；不同 AI CLI 的续跑语法不同：
+    // claude/cc-* → --continue；codex → resume --last；opencode → --continue；gemini → --resume；
+    // 未知 CLI → 不自动加（避免它把 --continue 当未知参数报错）。
+    let fresh = extra_args.iter().any(|a| a == "--va-fresh");
+    let mut all_args: Vec<String> = Vec::new();
+    let wants_continue = extra_args.iter().any(|a| a == "--continue" || a == "-c");
+    let explicit_resume = extra_args.iter().any(|a| a == "--resume");
+    let has_user_resume = wants_continue || explicit_resume;
+    let resume_args = resume_args_for_launcher(launcher_name, launcher_cmd);
+    if cfg.default.resume
+        && !fresh
+        && !has_user_resume
+        && !resume_args.is_empty()
+        && (wants_continue || has_continue_target(dir))
+    {
+        // 只有该目录真的存在历史对话时才加续跑参数（claude 无历史会直接报错退出；
+        // codex/opencode 同样先要求 has_continue_target 才续，避免首启带错参数）。
+        all_args.extend(resume_args.iter().map(|a| a.to_string()));
+    }
+    all_args.extend(cfg.default.args.iter().cloned());
+    all_args.extend(extra_args.iter().filter(|a| *a != "--va-fresh").cloned());
+    let mut s = String::new();
+    s.push_str("#!/bin/sh\n");
+    s.push_str("# 由 vibe-anchor 生成，供 tmux pane 执行。\n");
+    s.push_str("unset");
+    for v in STRIP_ENV {
+        s.push(' ');
+        s.push_str(v);
+    }
+    // render_script 生成时本身可能跑在别的 Claude 会话里（带 CLAUDE_CODE_*），
+    // 子进程再启动 Claude 时应断掉与外层会话的关联。
+    // 注意：ANTHROPIC_*（API key / BASE_URL / MODEL）是用户 claude 配置的一部分，
+    // 不能清掉，否则 `claude` 会变成未登录状态。
+    for (k, _) in std::env::vars() {
+        if (k.starts_with("CLAUDE") || k.starts_with("AI_AGENT"))
+            && !STRIP_ENV.contains(&k.as_str())
+        {
+            s.push(' ');
+            s.push_str(&k);
+        }
+    }
+    s.push_str("\n");
+    s.push_str(&format!("export PATH={}\n", sh_quote(&anchored_path())));
+    s.push_str(&format!("export LANG={}\n", sh_quote(&anchored_lang())));
+    s.push_str("unset LC_ALL LC_CTYPE 2>/dev/null || true\n");
+    s.push_str(&format!(
+        "export VIBE_ANCHOR_SESSION={}\n",
+        sh_quote(session)
+    ));
+    s.push_str(&format!("export VIBE_ANCHOR_DIR={}\n", sh_quote(dir)));
+    s.push_str(&format!(
+        "export STATUSBAR_LAUNCHER={}\n",
+        sh_quote(launcher_name)
+    ));
+    // goal 模式需要提高 Stop hook 连续 block 上限（Claude Code 默认只有 3~4 次）
+    if !cfg.env.contains_key(BLOCK_CAP_ENV) && std::env::var(BLOCK_CAP_ENV).is_err() {
+        s.push_str(&format!("export {}={}\n", BLOCK_CAP_ENV, DEFAULT_BLOCK_CAP));
+    }
+    // 限制上下文成本：Claude 家族启动器默认注入 CLAUDE_CODE_AUTO_COMPACT_WINDOW
+    // （上下文接近阈值时自动 compact，避免每轮 cache_read 随上下文线性膨胀）。
+    if should_inject_auto_compact(launcher_name, launcher_cmd, cfg.limits.auto_compact_window) {
+        let env_has = cfg.env.contains_key("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
+            || std::env::var("CLAUDE_CODE_AUTO_COMPACT_WINDOW").is_ok();
+        if let Some(w) = auto_compact_export(cfg.limits.auto_compact_window, env_has) {
+            s.push_str(&format!("export CLAUDE_CODE_AUTO_COMPACT_WINDOW={w}\n"));
+        }
+    }
+    for (k, v) in &cfg.env {
+        if k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !k.is_empty() {
+            s.push_str(&format!("export {k}={}\n", sh_quote(v)));
+        }
+    }
+    s.push_str(&format!("cd {} || exit 1\n", sh_quote(dir)));
+    let mut cmd = format!("exec {}", sh_quote(launcher_cmd));
+    for a in &all_args {
+        cmd.push(' ');
+        cmd.push_str(&sh_quote(a));
+    }
+    s.push_str(&cmd);
+    s.push('\n');
+    s
+}
+
+pub fn write_script(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("创建目录失败 {}：{e}", parent.display()))?;
+    }
+    std::fs::write(path, content)
+        .map_err(|e| format!("写入启动脚本失败 {}：{e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// 组合配置的环境表（目前只有全局 [env]）。
+pub fn config_env(cfg: &Config) -> HashMap<String, String> {
+    let mut m = HashMap::new();
+    for (k, v) in &cfg.env {
+        m.insert(k.clone(), v.clone());
+    }
+    m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    #[test]
+    fn render_script_resume_args_per_launcher() {
+        let cfg = Config::default();
+        let tmp = std::env::temp_dir().join(format!("va-launch-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let proj = tmp.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let dir = proj.to_string_lossy().to_string();
+        // 在 HOME 下建一个假的 claude projects 记录，验证 has_continue_target_in 判据
+        let slug = dir.replace('/', "-");
+        let hist = tmp.join(".claude").join("projects").join(&slug);
+        std::fs::create_dir_all(&hist).unwrap();
+        assert!(
+            !has_continue_target_in(&dir, &tmp.to_string_lossy()),
+            "空项目目录不该有历史"
+        );
+        std::fs::write(hist.join("s.jsonl"), "{}\n").unwrap();
+        assert!(has_continue_target_in(&dir, &tmp.to_string_lossy()));
+
+        // 当前进程 HOME 下本项目目录没有 claude 历史（测试临时目录）→ 不应加续跑参数；
+        // 续跑参数本身在 render_script 里由 resume_args_for_launcher 决定，这里验证映射与 fresh 行为。
+        let r = |name: &str, cmd: &str| render_script(&cfg, "va-t-1", &dir, name, cmd, &[]);
+        let s_unk = r("weird-cli", "weird-cli");
+        assert!(s_unk.contains("exec 'weird-cli'"), "{s_unk}");
+        assert!(!s_unk.contains("--continue"));
+        let s_fresh = render_script(
+            &cfg,
+            "va-t-1",
+            &dir,
+            "codex",
+            "codex",
+            &["--va-fresh".to_string()],
+        );
+        assert!(!s_fresh.contains("resume"), "{s_fresh}");
+        assert!(!s_fresh.contains("--va-fresh"), "{s_fresh}");
+        // 直接验证映射表
+        assert_eq!(
+            resume_args_for_launcher("claude", "claude"),
+            &["--continue"]
+        );
+        assert_eq!(
+            resume_args_for_launcher("cc-opencode-001", "cc-opencode-001"),
+            &["--continue"]
+        );
+        assert_eq!(
+            resume_args_for_launcher("codex", "codex"),
+            &["resume", "--last"]
+        );
+        assert_eq!(
+            resume_args_for_launcher("opencode", "opencode"),
+            &["--continue"]
+        );
+        assert_eq!(resume_args_for_launcher("gemini", "gemini"), &["--resume"]);
+        assert!(resume_args_for_launcher("weird-cli", "weird-cli").is_empty());
+        assert!(is_claude_family("claude", "claude"));
+        assert!(is_claude_family("cc-agent-001", "cc-agent-001"));
+        assert!(!is_claude_family("codex", "codex"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn render_script_injects_auto_compact_window_for_claude_family() {
+        assert_eq!(Config::default().limits.auto_compact_window, 150_000);
+        assert!(should_inject_auto_compact("claude", "claude", 150_000));
+        assert!(should_inject_auto_compact(
+            "cc-opendesign-003",
+            "cc-opendesign-003",
+            150_000
+        ));
+        assert!(
+            !should_inject_auto_compact("codex", "codex", 150_000),
+            "非 claude 家族不注入"
+        );
+        assert!(
+            !should_inject_auto_compact("cc-x", "cc-x", 0),
+            "窗口 0 关闭"
+        );
+        assert_eq!(auto_compact_export(150_000, false), Some(150_000));
+        assert_eq!(
+            auto_compact_export(150_000, true),
+            None,
+            "[env] 已显式设置不覆盖"
+        );
+        assert_eq!(auto_compact_export(0, false), None);
+
+        let cfg = Config::default();
+        let dir = std::env::temp_dir().join(format!("va-compact-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let d = dir.to_string_lossy().to_string();
+        // 清掉当前环境里的变量，避免测试机上有值干扰
+        let saved = std::env::var("CLAUDE_CODE_AUTO_COMPACT_WINDOW").ok();
+        unsafe { std::env::remove_var("CLAUDE_CODE_AUTO_COMPACT_WINDOW") };
+        let s_claude = render_script(&cfg, "va-t-1", &d, "claude", "claude", &[]);
+        assert!(
+            s_claude.contains("export CLAUDE_CODE_AUTO_COMPACT_WINDOW=150000"),
+            "{s_claude}"
+        );
+        let s_cc = render_script(
+            &cfg,
+            "va-t-1",
+            &d,
+            "cc-opendesign-003",
+            "cc-opendesign-003",
+            &[],
+        );
+        assert!(
+            s_cc.contains("export CLAUDE_CODE_AUTO_COMPACT_WINDOW=150000"),
+            "{s_cc}"
+        );
+        let s_codex = render_script(&cfg, "va-t-1", &d, "codex", "codex", &[]);
+        assert!(
+            !s_codex.contains("CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
+            "{s_codex}"
+        );
+        let mut cfg_off = Config::default();
+        cfg_off.limits.auto_compact_window = 0;
+        let s_off = render_script(&cfg_off, "va-t-1", &d, "claude", "claude", &[]);
+        assert!(
+            !s_off.contains("CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
+            "{s_off}"
+        );
+        let mut cfg_custom = Config::default();
+        cfg_custom.limits.auto_compact_window = 200_000;
+        let s_custom = render_script(&cfg_custom, "va-t-1", &d, "claude", "claude", &[]);
+        assert!(
+            s_custom.contains("export CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000"),
+            "{s_custom}"
+        );
+        let mut cfg_env = Config::default();
+        cfg_env
+            .env
+            .insert("CLAUDE_CODE_AUTO_COMPACT_WINDOW".into(), "120000".into());
+        let s_env = render_script(&cfg_env, "va-t-1", &d, "claude", "claude", &[]);
+        assert!(
+            s_env.contains("export CLAUDE_CODE_AUTO_COMPACT_WINDOW='120000'"),
+            "{s_env}"
+        );
+        assert_eq!(
+            s_env.matches("CLAUDE_CODE_AUTO_COMPACT_WINDOW").count(),
+            1,
+            "不重复导出"
+        );
+        if let Some(v) = saved {
+            unsafe { std::env::set_var("CLAUDE_CODE_AUTO_COMPACT_WINDOW", v) };
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

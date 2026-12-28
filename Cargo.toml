@@ -1,0 +1,24 @@
+[package]
+name = "vibe-goal"
+version = "0.1.0"
+edition = "2024"
+description = "Goal-driven autonomous execution for Claude Code: plan, task phases, budgets, evidence gates, Stop hook continuation and watchdog recovery."
+license = "MIT"
+repository = "https://github.com/vibe-coding-labs/vibe-goal"
+readme = "README.md"
+keywords = ["claude-code", "ai-agent", "goal", "workflow", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+
+[[bin]]
+name = "vibe-goal"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+toml = "0.8"
+libc = "0.2"
+
+[profile.release]
+strip = true
+lto = "thin"
