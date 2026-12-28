@@ -37,4 +37,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (deduplicated by `(dir, session_id)`).
 - Legacy single-file `.vibe-anchor/goal/state.json` is migrated once into the
   owning session's directory instead of being shared by every session.
+- Removed dead hook rebind helper and unreachable legacy guard; hooks now
+  resolve a session only through its own state directory, plus
+  `claim_cleared_session_for_hook` (empty session id + same tmux, rejects
+  ambiguous candidates and never steals a live session).
+- A residual legacy root `state.json` is cleaned when the owning session
+  directory already exists (without overwriting its state/report); docs for
+  prompts/help/handoff/report now point at `sessions/<session_id>/...`.
 - `install.sh` (source/release modes with `VIBE_GOAL_*` options) and CI.

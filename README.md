@@ -151,7 +151,6 @@ With vibe-anchor:
 | `.vibe-anchor/goal/sessions/<session_id>/handoff.md` | rotate handoff record |
 | `.vibe-anchor/goal/sessions/<session_id>/archive/` | archived old transcripts |
 | `.vibe-anchor/goal/sessions/<session_id>/report.md`, `retro.md`, `review-<task>.md`, `audit.json` | deliverables |
-| `.vibe-anchor/goal/audit.json` | machine-level audit summary |
 | `~/.local/state/vibe-goal/goal-watchdog.log` | watchdog log |
 | `~/.local/state/vibe-anchor/events.log` | shared event log (JSON Lines) |
 
@@ -167,12 +166,12 @@ State reads/writes hold `state.lock` (flock) with read-modify-write inside the l
       handoff.md        # rotate handoff
       archive/          # archived transcripts
       report.md / retro.md / review-<task>.md
-  audit.json            # machine-level audit summary
 ```
 
 - The session id comes from the global `--session-id <id>` flag (accepted by every subcommand), `--session-id` on hook/bridge commands, the `CLAUDE_CODE_SESSION_ID` environment variable, or the `session_id` field of the Claude Code hook JSON input (`hook` / `session-start`).
 - All writes for a session are serialized by that session's `state.lock` (flock) under `sessions/<session_id>/`; two sessions writing concurrently never interleave or overwrite each other's evidence, tasks or budgets.
-- A legacy single-file `.vibe-anchor/goal/state.json` from older versions is migrated once into `sessions/<session_id>/` of the session that owns it on first access; the root file is then no longer used.
+- A legacy single-file `.vibe-anchor/goal/state.json` from older versions is migrated once into `sessions/<session_id>/` of the session that owns it on first access; the root file is then removed (a residual root file is cleaned without overwriting an existing session state/report).
+- Prompts, handoff, report and help point at the session-scoped paths (`.vibe-anchor/goal/sessions/<session_id>/...`), never the shared root.
 - `watchdog`, `kickoff`, `human-attach`, `human-detach` and `rotate` resolve the target session by explicit `--session-id` / `--session` / `--pid`, and refuse ambiguous or mismatched targets when several sessions exist in the same project.
 
 ## Development

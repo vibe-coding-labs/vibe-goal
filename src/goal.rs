@@ -1,6 +1,6 @@
 //! 内置 goal 模式：目标拆解 / 预算（turns·tokens·分钟）/ 证据验收 / Stop hook 自动续跑。
 //!
-//! 状态保存在项目目录的 `.vibe-anchor/goal/state.json`（同时生成 `.vibe-anchor/.gitignore` 忽略 `*`）。
+//! 状态保存在项目目录的 `.vibe-anchor/goal/sessions/<session_id>/state.json`（每个 Claude Code 会话一份；同时生成 `.vibe-anchor/.gitignore` 忽略 `*`）。
 //! 斜线命令 `/vibe-goal` 与 Stop hook 由 `vibe-goal install` 安装到 `~/.claude/`。
 
 use std::collections::BTreeSet;
@@ -787,7 +787,7 @@ pub struct GoalState {
     /// watchdog 最近投递记录（去重/退避用；只保留最近若干条）
     #[serde(default)]
     pub recent_deliveries: Vec<DeliveryRec>,
-    /// rotate 后为 true：提示新会话先读 `.vibe-anchor/goal/handoff.md`（有进展后清零）
+    /// rotate 后为 true：提示新会话先读其会话目录下的 `handoff.md`（有进展后清零）
     #[serde(default)]
     pub handoff_pending: bool,
     /// watchdog/自动动作失败计数（rotate-failed / rebuild-failed / missing 等）
@@ -1004,7 +1004,7 @@ pub fn project_dir() -> Result<PathBuf, String> {
     std::env::current_dir().map_err(|e| format!("取当前目录失败：{e}"))
 }
 
-/// Hook 的项目目录只认会话的 cwd 树：从 cwd 逐级向上找最近的 `.vibe-anchor/goal/state.json`。
+/// Hook 的项目目录只认会话的 cwd 树：从 cwd 逐级向上找最近的 `.vibe-anchor/goal/` 存储（legacy state 或任一 `sessions/*/state.json`）。
 /// 不再根据 Claude 的 transcript_path（~/.claude/projects/<slug>）去 `slug.replace('-','/')`
 /// 猜一个目录并读取它的 state——那会把 '-' 猜错成别的项目目录，凭空读/写别的项目的 goal。
 fn resolve_hook_dir(input: &HookInput) -> Result<PathBuf, String> {
@@ -1016,21 +1016,6 @@ fn resolve_hook_dir(input: &HookInput) -> Result<PathBuf, String> {
 /// 绑定为空（旧 state）或 env 未设置（手动/非 vibe-anchor 会话）时放行；否则必须同名。
 pub(crate) fn hook_session_matches(bound_tmux: &str, env_tmux: &str) -> bool {
     bound_tmux.is_empty() || env_tmux.is_empty() || bound_tmux == env_tmux
-}
-
-/// 纯函数：hook 收到新的 Claude session_id 时，是否允许重绑 goal。
-/// - 不同 tmux 会话 → 拒绝（多会话同目录时防止旧大会话抢走绑定）；
-/// - 同一 tmux 会话（或未绑定/无 env 的旧调用）→ 允许（重启/--resume/--continue 后 session_id 变化）。
-pub(crate) fn hook_may_rebind_session(
-    bound_tmux: &str,
-    env_tmux: &str,
-    old_session_id: &str,
-    new_session_id: &str,
-) -> bool {
-    if !hook_session_matches(bound_tmux, env_tmux) {
-        return false;
-    }
-    !new_session_id.is_empty() && new_session_id != old_session_id
 }
 
 fn resolve_hook_dir_with_env(input: &HookInput, env_dir: &str) -> Result<PathBuf, String> {
@@ -1068,39 +1053,30 @@ fn hook_session_override(input: &HookInput) -> String {
     std::env::var("CLAUDE_CODE_SESSION_ID").unwrap_or_default()
 }
 
-/// 旧版未迁移状态无法在 hook 里区分归属，拒绝写入以免串会话。
-fn hook_has_legacy_unrouted(dir: &Path, sid: &str) -> bool {
-    if !sid.trim().is_empty() {
-        return false;
-    }
-    root_goal_dir(dir).join("state.json").is_file()
-}
-
-/// rotate 后 `session_id` 被清空，新会话（同 bound_tmux_session）需要认领 goal。
-/// `session_id == sid` 已在直路径命中；这里只匹配「空 session_id + 同 tmux（或任一方无 env）」的会话。
-fn claim_cleared_session_for_hook(
-    dir: &Path,
-    sid: &str,
-    bound_tmux: &str,
-    env_tmux: &str,
-) -> Option<String> {
-    if sid.trim().is_empty() || !hook_session_matches(bound_tmux, env_tmux) {
+/// rotate 后 `session_id` 被清空，新会话（同 tmux）需要认领 goal。
+/// 边界：只认领「空 session_id + 绑定 tmux 匹配」的会话；空 sid / 多个候选（歧义）/
+/// 目标会话已有 state 时一律返回 None，绝不猜。正常会话（session_id 非空）不会被抢走。
+fn claim_cleared_session_for_hook(dir: &Path, sid: &str, env_tmux: &str) -> Option<String> {
+    if sid.trim().is_empty() {
         return None;
     }
     let sroot = root_goal_dir(dir).join("sessions");
     let mut cands: Vec<(String, GoalState)> = Vec::new();
     if let Ok(rd) = std::fs::read_dir(&sroot) {
         for e in rd.flatten() {
-            let p = e.path();
-            if !p.join("state.json").is_file() {
-                continue;
-            }
-            if let Some(st) = load_state_for(dir, &e.file_name().to_string_lossy()) {
-                if st.session_id.trim().is_empty()
-                    && hook_session_matches(&st.bound_tmux_session, env_tmux)
-                {
-                    cands.push((e.file_name().to_string_lossy().to_string(), st));
-                }
+            let sp = e.path().join("state.json");
+            let text = match std::fs::read_to_string(&sp) {
+                Ok(t) => t,
+                Err(_) => continue,
+            };
+            let st: GoalState = match serde_json::from_str(&text) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            if st.session_id.trim().is_empty()
+                && hook_session_matches(&st.bound_tmux_session, env_tmux)
+            {
+                cands.push((e.file_name().to_string_lossy().to_string(), st));
             }
         }
     }
@@ -1149,6 +1125,23 @@ pub fn session_goal_dir(dir: &Path, session_id: &str) -> PathBuf {
     root_goal_dir(dir)
         .join("sessions")
         .join(normalize_session_id(session_id))
+}
+
+/// 会话产物在项目根下的相对路径（提示文案用）：`.vibe-anchor/goal/sessions/<session_id>/<name>`。
+/// 会话 ID 取 state 记录值 > 显式提示 > 当前进程会话 > `default`。
+fn session_rel_path_for(st: &GoalState, sid_hint: &str, name: &str) -> String {
+    let sid = if !st.session_id.trim().is_empty() {
+        st.session_id.trim().to_string()
+    } else if !sid_hint.trim().is_empty() {
+        sid_hint.trim().to_string()
+    } else {
+        current_session_id()
+    };
+    format!(
+        ".vibe-anchor/goal/sessions/{}/{}",
+        normalize_session_id(&sid),
+        name
+    )
 }
 
 /// 会话 ID 规范化成安全的目录名：空 → `default`；只保留 `[A-Za-z0-9._-]`，其余换成 `_`。
@@ -1299,16 +1292,20 @@ fn try_claim_legacy(db_dir: &Path, cur_sid: &str) -> Option<PathBuf> {
         legacy_sid.clone()
     };
     let dest = session_goal_dir(db_dir, &owner_sid);
-    if dest.join("state.json").is_file() {
-        return Some(dest);
-    }
     let _lock = ProjectMetaLock::acquire(db_dir, "migrate.lock").ok()?;
     // 锁内复查（可能被并发进程先迁移了）
-    if dest.join("state.json").is_file() {
-        return Some(dest);
-    }
     if !legacy.is_file() {
-        return None;
+        return if dest.join("state.json").is_file() {
+            Some(dest)
+        } else {
+            None
+        };
+    }
+    // 目标会话已有 state（并发/重复迁移后的残留 legacy）：不覆盖目标，只搬走不冲突的文档产物并清掉旧 state。
+    if dest.join("state.json").is_file() {
+        move_legacy_docs(&gd, &dest);
+        let _ = std::fs::remove_file(&legacy);
+        return Some(dest);
     }
     lst = peek(&legacy)?;
     if lst.session_id.trim().is_empty() && !cur.is_empty() {
@@ -1317,11 +1314,17 @@ fn try_claim_legacy(db_dir: &Path, cur_sid: &str) -> Option<PathBuf> {
     std::fs::create_dir_all(&dest).ok()?;
     let text = serde_json::to_string_pretty(&lst).ok()?;
     write_atomic(&dest.join("state.json"), &text).ok()?;
-    // 旧版同目录的文档产物（report/retro/handoff/review/audit/archive）一并搬进会话目录
-    if let Ok(rd) = std::fs::read_dir(&gd) {
+    move_legacy_docs(&gd, &dest);
+    let _ = std::fs::remove_file(&legacy);
+    Some(dest)
+}
+
+/// 把旧版根目录下的文档产物（report/retro/handoff/review/audit/archive）搬进会话目录；
+/// 目标已有同名文件时不覆盖（保留会话目录里更新的版本），只搬不冲突的。
+fn move_legacy_docs(gd: &Path, dest: &Path) {
+    if let Ok(rd) = std::fs::read_dir(gd) {
         for e in rd.flatten() {
-            let name = e.file_name();
-            let ns = name.to_string_lossy().to_string();
+            let ns = e.file_name().to_string_lossy().to_string();
             if ns == "sessions"
                 || ns == "state.json"
                 || ns == "state.lock"
@@ -1332,11 +1335,13 @@ fn try_claim_legacy(db_dir: &Path, cur_sid: &str) -> Option<PathBuf> {
             {
                 continue;
             }
-            let _ = std::fs::rename(e.path(), dest.join(&ns));
+            let to = dest.join(&ns);
+            if to.exists() {
+                continue;
+            }
+            let _ = std::fs::rename(e.path(), to);
         }
     }
-    let _ = std::fs::remove_file(&legacy);
-    Some(dest)
 }
 
 /// 按会话解析 goal 目录（含旧 state 迁移；无会话 ID 且项目只有一个会话时兼容落到该会话）。
@@ -1347,10 +1352,15 @@ pub fn goal_dir_for(dir: &Path, session_id: &str) -> PathBuf {
 fn resolve_session_goal_dir(dir: &Path, session_id: &str) -> PathBuf {
     let cur = session_id.trim();
     let direct = session_goal_dir(dir, cur);
+    let root = root_goal_dir(dir);
     if direct.join("state.json").is_file() {
+        // 目标会话已存在时也检查是否有归属本会话的 legacy 残留（并发迁移后留在根目录的 state.json）：
+        // 只在归属匹配时清理，绝不动其他会话的 legacy；不影响返回的 direct 目录。
+        if root.join("state.json").is_file() {
+            let _ = try_claim_legacy(dir, cur);
+        }
         return direct;
     }
-    let root = root_goal_dir(dir);
     if root.join("state.json").is_file() {
         if let Some(d) = try_claim_legacy(dir, cur) {
             return d;
@@ -2013,9 +2023,9 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
     out.push_str(&format!(
         "\n- 复盘（retro）：{}\n\n",
         if has_retro {
-            "已记录（.vibe-anchor/goal/retro.md）"
+            format!("已记录（{}）", session_rel_path_for(st, "", "retro.md"))
         } else {
-            "未生成（可用 `goal retro`）"
+            "未生成（可用 `goal retro`）".to_string()
         }
     ));
     // 预算与运行审计：三轴预算利用率 + 过程事件统计 + 完成方式
@@ -2149,7 +2159,7 @@ fn task_review_passed(t: &Task) -> bool {
     t.phases.iter().any(|p| p.name == "review" && p.satisfied())
 }
 
-/// 把报告写到 .vibe-anchor/goal/report.md，返回路径。
+/// 把报告写到当前会话的 `.vibe-anchor/goal/sessions/<session_id>/report.md`，返回路径。
 pub fn write_report(dir: &Path, st: &GoalState, now: i64) -> Result<PathBuf, String> {
     let p = goal_dir(dir).join("report.md");
     if let Some(parent) = p.parent() {
@@ -2161,6 +2171,10 @@ pub fn write_report(dir: &Path, st: &GoalState, now: i64) -> Result<PathBuf, Str
 
 /// rotate 交接记录（Markdown）：新会话读它就能接上，不再靠 --continue 复灌几十 MiB 旧历史。
 pub fn render_handoff(st: &GoalState, now: i64) -> String {
+    render_handoff_for(st, "", now)
+}
+
+fn render_handoff_for(st: &GoalState, sid_hint: &str, now: i64) -> String {
     let mut out = String::new();
     out.push_str(&format!(
         "# vibe-goal 交接记录（rotate 后新会话先读我）\n\n"
@@ -2326,7 +2340,10 @@ pub fn render_handoff(st: &GoalState, now: i64) -> String {
             h.note.chars().take(160).collect::<String>()
         ));
     }
-    out.push_str("\n> 旧会话的对话记录已归档到 `.vibe-anchor/goal/archive/`（不会自动载入）。以上内容就是全部上下文。\n");
+    out.push_str(&format!(
+        "\n> 旧会话的对话记录已归档到 `{}`（不会自动载入）。以上内容就是全部上下文。\n",
+        session_rel_path_for(st, sid_hint, "archive/")
+    ));
     out
 }
 
@@ -2341,7 +2358,8 @@ pub fn write_handoff_for(
     if let Some(parent) = p.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建 goal 目录失败：{e}"))?;
     }
-    write_atomic(&p, &render_handoff(st, now)).map_err(|e| format!("写 handoff.md 失败：{e}"))?;
+    write_atomic(&p, &render_handoff_for(st, session_id, now))
+        .map_err(|e| format!("写 handoff.md 失败：{e}"))?;
     Ok(p)
 }
 
@@ -2662,7 +2680,10 @@ pub(crate) fn compact_prompt(st: &GoalState, now: i64) -> String {
     let mut p = String::new();
     p.push_str("【vibe-goal 续跑】");
     if st.handoff_pending {
-        p.push_str("先 Read `.vibe-anchor/goal/handoff.md` 接续 rotate 前的进度。");
+        p.push_str(&format!(
+            "先 Read `{}` 接续 rotate 前的进度。",
+            session_rel_path_for(st, "", "handoff.md")
+        ));
     }
     p.push('\n');
     if let Some(i) = current_phase_index(t) {
@@ -2785,8 +2806,11 @@ fn continuation_prompt(st: &GoalState, now: i64) -> String {
     // rotate 后的新会话上下文是干净的：必须先读交接记录，否则会丢失前因后果
     if st.handoff_pending {
         p.push_str(
-            "【先读交接记录】上下文刚经过 rotate 重置（新会话不再 --continue 旧对话）。\n第一步务必先读 `.vibe-anchor/goal/handoff.md`（用 Read 工具），它包含：目标、当前任务与验收标准、\
+            &format!(
+                "【先读交接记录】上下文刚经过 rotate 重置（新会话不再 --continue 旧对话）。\n第一步务必先读 `{}`（用 Read 工具），它包含：目标、当前任务与验收标准、\
 已有证据、已完成任务要点、下一步。读完再动手，不要凭记忆猜。\n",
+                session_rel_path_for(st, "", "handoff.md")
+            ),
         );
     }
     // 阶段门控：当前阶段的要求写在最前面（方法论驱动的执行顺序）
@@ -2940,11 +2964,12 @@ fn continuation_prompt(st: &GoalState, now: i64) -> String {
         }
     ));
     if rotate_hint {
-        p.push_str(
+        p.push_str(&format!(
             "【上下文将满】先落证据/achieve 当前任务，然后运行 `vibe-goal rotate`\n\
-（会写 `.vibe-anchor/goal/handoff.md` 交接记录 + 归档旧 transcript，再用干净上下文重建会话，\n\
+（会写 `{}` 交接记录 + 归档旧 transcript，再用干净上下文重建会话，\n\
 新会话第一步先 read handoff.md 接上；goal 不会丢）。若 rotate 被拒（有人连接/人工接管 hold）不要重试，继续当前任务，分离/交还自动后再 rotate。\n",
-        );
+            session_rel_path_for(st, "", "handoff.md")
+        ));
     }
     // 停滞感知：连续多轮没有新证据/进展 → 升级提示，避免原地打转或偷懒
     if st.turns_since_progress >= STALL_WARN_TURNS {
@@ -5576,7 +5601,7 @@ fn phase_may_skip(t: &Task, phase: &str) -> bool {
 }
 
 /// 阶段通过前的额外门控：
-/// - `review`：必须有审查产物 `.vibe-anchor/goal/review-<task>.md`（由 `goal review` 生成），
+/// - `review`：必须有审查产物（会话目录下 `.vibe-anchor/goal/sessions/<session_id>/review-<task>.md`，由 `goal review` 生成），
 ///   或在 `phase next` 时给出非空说明（说明查了什么）；
 /// - `verify`：该任务必须有 validate 且最近连续通过 ≥1 轮（没有 validate 的任务不设此门）。
 fn phase_gate_check(
@@ -7588,10 +7613,7 @@ fn cmd_hook_with_input_env(input: &HookInput, env_dir: &str) -> Result<i32, Stri
     // 会话隔离：绝不读写其他会话的 state；本会话无 goal 时只尝试认领 rotate 清空 session_id 的同 tmux 会话。
     let env_tmux = current_tmux_session();
     if load_state(&dir).is_none() {
-        if sid.is_empty() || hook_has_legacy_unrouted(&dir, &sid) {
-            return Ok(0);
-        }
-        if claim_cleared_session_for_hook(&dir, &sid, &env_tmux, &env_tmux).is_none() {
+        if claim_cleared_session_for_hook(&dir, &sid, &env_tmux).is_none() {
             return Ok(0); // 本会话没有 goal：放行
         }
     }
@@ -7957,10 +7979,7 @@ fn session_start_context_env(input: &HookInput, env_dir: &str) -> Result<Option<
     // 会话隔离：只读本会话的 state；无则尝试认领 rotate 清空 session_id 的同 tmux 会话。
     let env_tmux = current_tmux_session();
     if load_state(&dir).is_none() {
-        if hook_has_legacy_unrouted(&dir, &sid) {
-            return Ok(None);
-        }
-        if claim_cleared_session_for_hook(&dir, &sid, &env_tmux, &env_tmux).is_none() {
+        if claim_cleared_session_for_hook(&dir, &sid, &env_tmux).is_none() {
             return Ok(None);
         }
     }
@@ -7977,9 +7996,10 @@ fn session_start_context_env(input: &HookInput, env_dir: &str) -> Result<Option<
     let mut ctx = String::new();
     ctx.push_str("【vibe-goal 进行中，新会话立刻开工】\n");
     if st.handoff_pending {
-        ctx.push_str(
-            "（本目录有 `.vibe-anchor/goal/handoff.md` 交接记录：若你是 rotate/重建后的新会话，先 Read 它再动手。）\n",
-        );
+        ctx.push_str(&format!(
+            "（本会话有 `{}` 交接记录：若你是 rotate/重建后的新会话，先 Read 它再动手。）\n",
+            session_rel_path_for(&st, &sid, "handoff.md")
+        ));
     }
     // SessionStart 首轮给完整指南（自审清单/省 token 规则/完整工作流），后续 Stop hook 轮次走紧凑版
     ctx.push_str(&continuation_prompt(&st, now_secs()));
@@ -8014,7 +8034,7 @@ allowed-tools: ["Bash(vibe-goal:*)", "Read", "Glob", "Grep", "Bash(git:*)", "Bas
 - **review [--note <结论>]**：运行 `vibe-goal review [--note "approve/needs-change：说明"]` 生成 `review-<task>.md`（git diff 摘要 + 审查清单 + 验收标准证据）。
 - **retro [--print]**：运行 `vibe-goal retro` 生成 `retro.md`（做了什么/卡在哪/下次如何避免/方法论是否有效）；goal 达成时自动生成。
 - **verify [--task Tx]**：运行 `vibe-goal verify` 做验收自检（阶段/证据/validate/审查产物/strict），逐项 PASS/FAIL 不改状态；有 FAIL 先修再 achieve。
-- **audit [--json]**：运行 `vibe-goal audit` 看运行审计（预算利用率/证据/validate 失败/rotate/auto vs 人工），写 `.vibe-anchor/goal/audit.json`。
+- **audit [--json]**：运行 `vibe-goal audit` 看运行审计（预算利用率/证据/validate 失败/rotate/auto vs 人工），写 `.vibe-anchor/goal/sessions/<session_id>/audit.json`。
 - **insights [--json] [--top N]**：运行 `vibe-goal insights` 看机器级分析（全部 goal 的 token 排行/nudge·rotate 热点/证据膨胀/停滞/建议）。
 - **achieve**：运行 `vibe-goal achieve`（每条标准都要有证据，validate 必须**连续通过** min_validate_rounds 轮（默认 2 轮，不是跑一次就行），有阶段的任务还需阶段全部通过且 review 产物不过期）。等价更省事：全部证据齐后直接 **`vibe-goal finish`**。
 - **block <原因>**：运行 `vibe-goal block "<原因>"`。
@@ -8332,22 +8352,22 @@ fn help_text() -> &'static str {
   /vibe-goal status | current   查看计划/预算/当前任务/验收标准覆盖（带上下文/rotate 体检）
   /vibe-goal evidence --criterion N "说明" [--criterion M "说明2"]   为验收标准记录证据（可一次多组；需真实锚点；拒绝敷衍与重复）
   /vibe-goal finish [--note 说明]   一站式收尾：自动跑满 validate 连续轮数 → 自动过剩余阶段（含自动生成 review 产物）→ achieve 推进下一任务
-  /vibe-goal phase next --all [说明]   一次通过所有剩余阶段（review 缺产物自动生成；verify 仍要求 validate 通过）
+  /vibe-goal phase next --all [说明]   一次通过所有剩余阶段（review 缺产物自动生成会话目录下 review-<task>.md；verify 仍要求 validate 通过）
   /vibe-goal achieve            当前任务验收通过（每条标准都要有证据），切到下一任务
   /vibe-goal block "原因"       当前任务阻塞，切到下一任务或结束
   /vibe-goal pause | resume [--dir D]   暂停 / 恢复（--dir 在非当前目录上操作）
   /vibe-goal extend [--turns N] [--tokens N] [--minutes N]   调整预算
   /vibe-goal abandon [原因]     放弃（unmet）
   /vibe-goal clear              清除当前目录的 goal 状态
-  /vibe-goal rotate             上下文将满：归档旧 transcript + 写 handoff.md，用干净上下文重建会话（不带 --continue）
+  /vibe-goal rotate             上下文将满：归档旧 transcript + 写 sessions/<session_id>/handoff.md，用干净上下文重建会话（不带 --continue）
   /vibe-goal phase [list|next [说明]|note <说明>|skip <原因>|reset]  阶段门控：当前阶段要求/推进/跳过/重置
-  /vibe-goal review [--note <结论>]   生成 review-<task>.md（git diff 摘要 + 审查清单 + 标准证据）
-  /vibe-goal retro [--print]    生成复盘 retro.md（做了什么/卡在哪/下次如何避免/方法论是否有效）
+  /vibe-goal review [--note <结论>]   生成 sessions/<session_id>/review-<task>.md（git diff 摘要 + 审查清单 + 标准证据）
+  /vibe-goal retro [--print]    生成复盘 sessions/<session_id>/retro.md（做了什么/卡在哪/下次如何避免/方法论是否有效）
   /vibe-goal verify [--task Tx] 一次性验收自检（阶段/证据/validate/审查产物/strict），逐项 PASS/FAIL，不改状态
-  /vibe-goal audit [--json]     运行审计（预算利用率/证据/validate 失败/rotate/auto vs 人工），写 audit.json
+  /vibe-goal audit [--json]     运行审计（预算利用率/证据/validate 失败/rotate/auto vs 人工），写 sessions/<session_id>/audit.json
   /vibe-goal insights [--json] [--top N]  机器级分析：聚合本机全部 goal state + watchdog 日志（token 排行/nudge·rotate 热点/证据膨胀/停滞 goal/建议）
   /vibe-goal watchdog [--loop] [--auto] [--all]  兜底驱动：默认只处理当前项目；--all 扫描所有项目（仅 timer 兜底用）
-  /vibe-goal report [--print]   生成/打印交付报告（.vibe-anchor/goal/report.md）
+  /vibe-goal report [--print]   生成/打印交付报告（.vibe-anchor/goal/sessions/<session_id>/report.md）
   /vibe-goal help               本说明
 
 命令行（等价，可直接在终端用）：
@@ -8426,7 +8446,7 @@ API 重试：`status.rs` 识别 503/retrying/attempt 为 retrying（只扫底部
 兜底驱动：`goal watchdog [--loop] [--auto] [--all]` 定期处理 pursuing goal：默认只处理当前项目；显式 --all 才扫所有项目（systemd timer 使用 --all）：dead/missing→（--auto 自动重建）、
   idle 超阈值→投递续跑、transcript 超阈值→（--auto 自动 rotate）、waiting→needs-human；goal install 会装每 2 分钟的 watchdog timer。
 停滞感知：continuation prompt 显示距上次进展轮数，≥5 轮加【停滞警告】、≥15 轮加【严重停滞】；剩余 turns≤3 提示收尾。
-交付报告：goal 达成自动写 .vibe-anchor/goal/report.md；`goal report [--print]` 随时生成/打印。
+交付报告：goal 达成自动写 .vibe-anchor/goal/sessions/<session_id>/report.md；`goal report [--print]` 随时生成/打印。
 "#
 }
 
@@ -9981,20 +10001,9 @@ mod tests {
         // 旧 state（未绑定）/无 env（手动调用）放行
         assert!(hook_session_matches("", "va-snapsnap-1"));
         assert!(hook_session_matches("va-snapsnap-21a9741c", ""));
-        // 同 tmux 会话内 session_id 变化仍允许重绑（重启/--resume）
-        assert!(hook_may_rebind_session(
-            "va-x-1", "va-x-1", "s-old", "s-new"
-        ));
-        // 不同 tmux 会话即使 session_id 不同也拒绝
-        assert!(!hook_may_rebind_session(
-            "va-x-1", "va-x-2", "s-old", "s-new"
-        ));
-        // 同 id 无需重绑
-        assert!(!hook_may_rebind_session(
-            "va-x-1", "va-x-1", "s-old", "s-old"
-        ));
-        // 空新 id 不重绑
-        assert!(!hook_may_rebind_session("va-x-1", "va-x-1", "s-old", ""));
+        // 同 tmux 会话内（重启/--resume/session_id 变化）仍算匹配；不同 tmux 拒绝
+        assert!(hook_session_matches("va-x-1", "va-x-1"));
+        assert!(!hook_session_matches("va-x-1", "va-x-2"));
         // 旧 state 反序列化：缺 bound_tmux_session 字段 → 空串（兼容）
         let v = serde_json::to_value(state_with(task_with_criteria(1, 2))).unwrap();
         let mut v2 = v.clone();
@@ -12320,7 +12329,7 @@ mod tests {
         // 同 tmux 的新会话：认领并迁移到自己的会话目录，旧目录移除
         let _g = apply_session_override(Some("new-sid-0003".into()));
         // 用 env 为空（单测 VIBE_ANCHOR_SESSION 可能未设）匹配 bound 为空时的语义：
-        let claimed = claim_cleared_session_for_hook(&dir, "new-sid-0003", "va-old-1", "");
+        let claimed = claim_cleared_session_for_hook(&dir, "new-sid-0003", "va-old-1");
         assert_eq!(claimed.as_deref(), Some("old-sid-0001"));
         let got = load_state_for(&dir, "new-sid-0003").unwrap();
         assert_eq!(got.session_id, "new-sid-0003");
@@ -12884,11 +12893,18 @@ mod tests {
         // 用 VIBE_ANCHOR_STATE_DIR + PATH 临时环境跑子进程（release 二进制已随测试构建）。
         let exe = std::env::current_exe().unwrap();
         // current_exe 是测试二进制，不是 vibe-goal CLI；从目标目录找同目录的 vibe-goal
-        let target_bin = exe
-            .parent()
-            .and_then(|p| p.parent())
-            .map(|p| p.join("vibe-goal"));
-        if let Some(tb) = target_bin.filter(|p| p.is_file()) {
+        let target_dir = exe.parent().and_then(|p| p.parent());
+        let target_bin = target_dir
+            .map(|p| p.join("vibe-goal"))
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                // debug 测试二进制旁边可能没构建 debug CLI；回退到同 target 下的 release 产物。
+                target_dir
+                    .and_then(|p| p.parent())
+                    .map(|p| p.join("release").join("vibe-goal"))
+                    .filter(|p| p.is_file())
+            });
+        if let Some(tb) = target_bin {
             let st_dir = root.join("state");
             std::fs::create_dir_all(&st_dir).unwrap();
             std::fs::write(
@@ -13108,5 +13124,126 @@ mod tests {
             10
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claim_cleared_boundaries_empty_sid_ambiguity_existing_target() {
+        let dir = std::env::temp_dir().join(format!("vg-claim-edge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 空 sid 绝不认领
+        assert!(claim_cleared_session_for_hook(&dir, "", "va-x-1").is_none());
+        // 两个同 tmux 的空 session_id 候选 → 歧义，不认领任何一个
+        for (d, gid) in [("cand-a", "g-a"), ("cand-b", "g-b")] {
+            let mut st = state_with(task_with_criteria(1, 1));
+            st.goal_id = gid.into();
+            st.session_id.clear();
+            st.bound_tmux_session = "va-x-1".into();
+            save_state_for(&dir, d, &st).unwrap();
+        }
+        assert!(claim_cleared_session_for_hook(&dir, "new-sid-9", "va-x-1").is_none());
+        assert!(!state_path_for(&dir, "new-sid-9").is_file());
+        // 目标会话已有 state → 不覆盖、不认领
+        let mut existing = state_with(task_with_criteria(1, 1));
+        existing.goal_id = "g-existing".into();
+        existing.session_id = "new-sid-9".into();
+        save_state_for(&dir, "new-sid-9", &existing).unwrap();
+        assert!(claim_cleared_session_for_hook(&dir, "new-sid-9", "va-x-1").is_none());
+        assert_eq!(
+            load_state_for(&dir, "new-sid-9").unwrap().goal_id,
+            "g-existing"
+        );
+        // 不同 tmux 的空 sid 候选也不认领
+        let mut other = state_with(task_with_criteria(1, 1));
+        other.goal_id = "g-other".into();
+        other.session_id.clear();
+        other.bound_tmux_session = "va-x-2".into();
+        save_state_for(&dir, "cand-c", &other).unwrap();
+        assert!(claim_cleared_session_for_hook(&dir, "new-sid-10", "va-other-7").is_none());
+        // 非空 session_id 的会话即使 tmux 匹配也不会被认领（正常会话不可抢）
+        let mut live = state_with(task_with_criteria(1, 1));
+        live.goal_id = "g-live".into();
+        live.session_id = "live-sid-1".into();
+        live.bound_tmux_session = "va-x-3".into();
+        save_state_for(&dir, "live-sid-1", &live).unwrap();
+        assert!(claim_cleared_session_for_hook(&dir, "new-sid-11", "va-x-3").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_residual_cleaned_when_dest_already_exists_and_docs_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!("vg-legacy-res-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let gd = root_goal_dir(&dir);
+        std::fs::create_dir_all(&gd).unwrap();
+        // 目标会话已有（更新的）state + report；根目录遗留旧 state + 一份不冲突的 audit + 一份冲突的 report
+        let mut cur = state_with(task_with_criteria(1, 0));
+        cur.goal_id = "g-cur".into();
+        cur.session_id = "owner-1".into();
+        save_state_for(&dir, "owner-1", &cur).unwrap();
+        let sd = session_goal_dir(&dir, "owner-1");
+        std::fs::write(sd.join("report.md"), "new report\n").unwrap();
+        let mut old = state_with(task_with_criteria(1, 0));
+        old.goal_id = "g-old".into();
+        old.session_id = "owner-1".into();
+        std::fs::write(
+            gd.join("state.json"),
+            serde_json::to_string_pretty(&old).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(gd.join("report.md"), "old report\n").unwrap();
+        std::fs::write(gd.join("audit.json"), "{}\n").unwrap();
+        // 访问 owner：不覆盖目标 state/report，旧 state 清理，非冲突 audit 搬入
+        let got = load_state_for(&dir, "owner-1").unwrap();
+        assert_eq!(got.goal_id, "g-cur");
+        assert!(!gd.join("state.json").exists(), "残留 legacy state 应清理");
+        assert_eq!(
+            std::fs::read_to_string(sd.join("report.md")).unwrap(),
+            "new report\n"
+        );
+        assert!(sd.join("audit.json").is_file());
+        // 清理后 has_goal_storage 只依赖 sessions；list_session_states 不出现重复会话
+        let all = list_session_states(&dir);
+        assert_eq!(all.len(), 1);
+        assert!(
+            all.iter()
+                .any(|(s, st)| s == "owner-1" && st.goal_id == "g-cur")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_scoped_paths_appear_in_prompts_and_handoff() {
+        let mut st = state_with(task_with_criteria(1, 1));
+        st.session_id = "sid-abcd-1234".into();
+        st.handoff_pending = true;
+        push_history(&mut st, "retro", "完成");
+        let hp = compact_prompt(&st, 100);
+        assert!(
+            hp.contains(".vibe-anchor/goal/sessions/sid-abcd-1234/handoff.md"),
+            "{hp}"
+        );
+        assert!(!hp.contains(".vibe-anchor/goal/handoff.md"));
+        let fp = continuation_prompt(&st, 100);
+        assert!(
+            fp.contains(".vibe-anchor/goal/sessions/sid-abcd-1234/handoff.md"),
+            "{fp}"
+        );
+        let h = render_handoff(&st, 100);
+        assert!(
+            h.contains(".vibe-anchor/goal/sessions/sid-abcd-1234/archive/"),
+            "{h}"
+        );
+        let r = render_report(&st, 100);
+        assert!(
+            r.contains(".vibe-anchor/goal/sessions/sid-abcd-1234/retro.md"),
+            "{r}"
+        );
+        let help = help_text();
+        assert!(help.contains("sessions/<session_id>/handoff.md"));
+        assert!(help.contains("sessions/<session_id>/report.md"));
+        assert!(help.contains("sessions/<session_id>/audit.json"));
+        let slash = SLASH_COMMAND;
+        assert!(slash.contains(".vibe-anchor/goal/sessions/<session_id>/audit.json"));
     }
 }

@@ -151,7 +151,6 @@ vibe-goal finish
 | `.vibe-anchor/goal/sessions/<session_id>/handoff.md` | rotate 交接记录 |
 | `.vibe-anchor/goal/sessions/<session_id>/archive/` | 归档的旧 transcript |
 | `.vibe-anchor/goal/sessions/<session_id>/report.md`、`retro.md`、`review-<task>.md` | 交付产物 |
-| `.vibe-anchor/goal/audit.json` | 机器级审计汇总 |
 | `~/.local/state/vibe-goal/goal-watchdog.log` | watchdog 日志 |
 | `~/.local/state/vibe-anchor/events.log` | 共享事件日志（JSON Lines） |
 
@@ -167,12 +166,12 @@ state 读写持 `state.lock`（flock），锁内读-改-写；慢 validate 在�
       handoff.md        # rotate 交接
       archive/          # 归档的旧 transcript
       report.md / retro.md / review-<task>.md
-  audit.json            # 机器级审计汇总
 ```
 
 - 会话 ID 来源：全局 `--session-id <id>` 参数（所有子命令都接受）、`hook`/桥接命令的 `--session-id`、环境变量 `CLAUDE_CODE_SESSION_ID`，或 Claude Code hook JSON 输入里的 `session_id`（`hook` / `session-start`）。
 - 同一会话的所有写入由 `sessions/<session_id>/` 下的 `state.lock`（flock）串行化；两个会话并发写入不会互相交错或覆盖对方的证据、任务与预算。
-- 旧版本遗留的单份 `.vibe-anchor/goal/state.json` 在首次访问时按归属一次性迁移到对应会话的 `sessions/<session_id>/`，之后不再使用根目录文件。
+- 旧版本遗留的单份 `.vibe-anchor/goal/state.json` 在首次访问时按归属一次性迁移到对应会话的 `sessions/<session_id>/`，迁移后根目录旧 state 会被移除（残留根文件清理时不覆盖会话目录里已有的 state/report）。
+- 续跑提示、handoff、report 与 help 文案全部指向会话级路径（`.vibe-anchor/goal/sessions/<session_id>/...`），不再引用共享根目录。
 - `watchdog`、`kickoff`、`human-attach`、`human-detach`、`rotate` 按显式 `--session-id` / `--session` / `--pid` 定位目标会话，同一项目存在多个会话时对歧义或错配目标直接拒绝。
 
 ## 开发
