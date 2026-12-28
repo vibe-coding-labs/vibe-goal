@@ -125,7 +125,9 @@ pub const DOCS_CONVENTION_SHORT: &str = "文档：长期产物入 `docs/<类别>
 pub fn phase_requirement(name: &str) -> &'static str {
     match name {
         "research" => "调研现状：读相关代码/文档/测试/配置，写清现状、约束与影响面，禁止凭猜动手",
-        "plan" => "写清改动方案：要改哪些文件/函数、边界情况、测试计划、风险与回滚点；同时规划文档产物落在 docs/<类别>/（见文档落盘约定）",
+        "plan" => {
+            "写清改动方案：要改哪些文件/函数、边界情况、测试计划、风险与回滚点；同时规划文档产物落在 docs/<类别>/（见文档落盘约定）"
+        }
         "tdd" | "red" => {
             "测试先行（RED）：先写会失败的测试并实际运行看到红色输出（把失败输出留作证据），不要先写实现"
         }
@@ -133,7 +135,9 @@ pub fn phase_requirement(name: &str) -> &'static str {
         "tdd-refactor" | "refactor" => {
             "REFACTOR：消除重复/理顺结构，行为不变，每步重构后跑全量测试仍绿"
         }
-        "implement" => "实现：把改动真正写完整（含错误处理、边界、必要测试），跑通构建/测试；长期文档按 docs/<类别>/ 落盘并更新 docs/README.md 索引",
+        "implement" => {
+            "实现：把改动真正写完整（含错误处理、边界、必要测试），跑通构建/测试；长期文档按 docs/<类别>/ 落盘并更新 docs/README.md 索引"
+        }
         "review" => {
             "自审：逐条对照验收标准检查漏改/回归/边界/TODO，核对证据可复核（`vibe-goal review` 生成 review-<task>.md）"
         }
@@ -730,6 +734,9 @@ pub struct Budget {
     pub paused_total_secs: i64,
     #[serde(default)]
     pub paused_at: i64,
+    /// 预算来源：prompt（从目标文本自动识别）/ flag（--turns 等显式参数）/ ""（未设置）
+    #[serde(default)]
+    pub origin: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1769,6 +1776,205 @@ pub fn parse_minutes(s: &str) -> Result<u64, String> {
     }
 }
 
+/// 从目标文本里识别出的预算（各轴 None = 没识别到）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InferredBudget {
+    pub turns: Option<u64>,
+    pub tokens: Option<u64>,
+    pub minutes: Option<u64>,
+}
+
+impl InferredBudget {
+    pub fn any(&self) -> bool {
+        self.turns.is_some() || self.tokens.is_some() || self.minutes.is_some()
+    }
+
+    /// 人类可读的一句话摘要（供 plan/status 打印），如 `turns≤100 tokens≤5m minutes≤4h`。
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(v) = self.turns {
+            parts.push(format!("turns≤{v}"));
+        }
+        if let Some(v) = self.tokens {
+            parts.push(format!(
+                "tokens≤{}",
+                if v % 1_000_000 == 0 {
+                    format!("{}m", v / 1_000_000)
+                } else if v % 1_000 == 0 {
+                    format!("{}k", v / 1_000)
+                } else {
+                    v.to_string()
+                }
+            ));
+        }
+        if let Some(v) = self.minutes {
+            parts.push(format!(
+                "minutes≤{}",
+                if v % 60 == 0 {
+                    format!("{}h", v / 60)
+                } else {
+                    v.to_string()
+                }
+            ));
+        }
+        parts.join(" ")
+    }
+}
+
+/// 从目标文本里识别用户自带的三轴预算（轮次 / token / 时长），供 `plan` 自动写入 budget。
+///
+/// 显式 CLI 参数写法（`--turns 20` / `--tokens 2m` / `--minutes 1h`）优先并按原解析规则换算；
+/// 之后按自然语言匹配数字 + 关键词，任一轴重复出现时取最小的那个（用户给的是上限）。
+/// 刻意不匹配的形态：日期（`2026-12-29`）、百分比（`100%`）、版本号——那些紧跟的关键词不是预算词。
+pub fn infer_budget_text(text: &str) -> InferredBudget {
+    let mut out = InferredBudget::default();
+    let t = text.to_lowercase();
+    // 1) 文本里直接出现的 CLI 参数（参数值允许带引号/中文标点）
+    fn trim_val(s: &str) -> &str {
+        s.trim_matches(['"', '\'', ',', '，', '。', '、'])
+    }
+    let toks: Vec<&str> = t.split_whitespace().collect();
+    let mut i = 0;
+    while i < toks.len() {
+        match toks[i] {
+            "--turns" | "--max-iter" => {
+                if let Some(v) = toks.get(i + 1).and_then(|s| parse_amount(trim_val(s)).ok()) {
+                    out.turns = Some(v);
+                }
+                i += 1;
+            }
+            "--tokens" | "--token-budget" => {
+                if let Some(v) = toks.get(i + 1).and_then(|s| parse_tokens(trim_val(s)).ok()) {
+                    out.tokens = Some(v);
+                }
+                i += 1;
+            }
+            "--minutes" | "--time-budget" => {
+                if let Some(v) = toks
+                    .get(i + 1)
+                    .and_then(|s| parse_minutes(trim_val(s)).ok())
+                {
+                    out.minutes = Some(v);
+                }
+                i += 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    // 2) 自然语言：数字（允许 1.5 这种小数）+ 紧跟的关键词
+    let chars: Vec<char> = t.chars().collect();
+    let mut idx = 0;
+    while idx < chars.len() {
+        if !chars[idx].is_ascii_digit() {
+            idx += 1;
+            continue;
+        }
+        // 收集数字（含小数点和千分位逗号）
+        let start = idx;
+        let mut float = String::new();
+        while idx < chars.len()
+            && (chars[idx].is_ascii_digit() || chars[idx] == '.' || chars[idx] == ',')
+        {
+            if chars[idx] != ',' {
+                float.push(chars[idx]);
+            }
+            idx += 1;
+        }
+        let num: Option<f64> = float.parse().ok();
+        // 跳过空格，看紧跟的单位/关键词
+        let mut j = idx;
+        while j < chars.len() && chars[j].is_whitespace() {
+            j += 1;
+        }
+        let rest: String = chars[j..].iter().take(12).collect();
+        let take_min = |slot: &mut Option<u64>, v: u64| {
+            if v > 0 {
+                *slot = Some(slot.map_or(v, |old| old.min(v)));
+            }
+        };
+        let n = match num {
+            Some(n) if n > 0.0 => n,
+            _ => {
+                idx = start + 1;
+                continue;
+            }
+        };
+        // 轮次：轮 / 轮次 / iterations / iteration(s) / turns / rounds
+        if rest.starts_with('轮')
+            || rest.starts_with("回")
+            || rest.starts_with("iterations")
+            || rest.starts_with("iteration")
+            || rest.starts_with("turns")
+            || rest.starts_with("turn")
+            || rest.starts_with("rounds")
+            || rest.starts_with("round")
+        {
+            take_min(&mut out.turns, n as u64);
+            idx = j;
+            continue;
+        }
+        // token：万 / 千 / m / k / tokens / token
+        if rest.starts_with('万') {
+            take_min(&mut out.tokens, (n * 10_000.0) as u64);
+            idx = j + 1;
+            continue;
+        }
+        if rest.starts_with('千') {
+            take_min(&mut out.tokens, (n * 1_000.0) as u64);
+            idx = j + 1;
+            continue;
+        }
+        if rest.starts_with("tokens") || rest.starts_with("token") {
+            // 数字与 token 词之间的距离可能夹着单位
+            take_min(&mut out.tokens, n as u64);
+            idx = j;
+            continue;
+        }
+        // 时长：小时 / 分钟 / 天 / h / m(仅分钟语境) / hours / minutes / days
+        let unit_hour =
+            rest.starts_with('小') || rest.starts_with("hour") || rest.starts_with("hr");
+        let unit_min =
+            rest.starts_with('分') || rest.starts_with("minute") || rest.starts_with("mins");
+        let unit_day = rest.starts_with('天') || rest.starts_with("day");
+        let unit_h_ascii =
+            rest.starts_with('h') && !rest.starts_with("hour") && !rest.starts_with("hr");
+        if unit_hour || unit_h_ascii {
+            take_min(&mut out.minutes, (n * 60.0) as u64);
+            idx = j;
+            continue;
+        }
+        if unit_min {
+            take_min(&mut out.minutes, n as u64);
+            idx = j;
+            continue;
+        }
+        if unit_day {
+            take_min(&mut out.minutes, (n * 1440.0) as u64);
+            idx = j;
+            continue;
+        }
+        // 数字后紧跟 m/K/M（token 缩写）——只在前后文出现 token 词时才当作 token
+        if rest.starts_with('k') || rest.starts_with('m') {
+            let before: String = chars[start.saturating_sub(8)..start].iter().collect();
+            let after: String = chars[j..].iter().skip(1).take(8).collect();
+            let tokenish = before.contains("token") || after.contains("token");
+            if tokenish {
+                let mult = if rest.starts_with('k') {
+                    1_000.0
+                } else {
+                    1_000_000.0
+                };
+                take_min(&mut out.tokens, (n * mult) as u64);
+                idx = j + 1;
+                continue;
+            }
+        }
+        idx = start + 1;
+    }
+    out
+}
+
 /// 规范的预算耗尽判定：返回 (轴名, 可读说明)。轴顺序 turns → tokens → minutes。
 pub fn budget_exhausted_detail(st: &GoalState, now: i64) -> Option<(&'static str, String)> {
     let axis = budget_exhausted(st, now)?;
@@ -1856,6 +2062,117 @@ pub fn budget_nearing_limit(st: &GoalState, now: i64) -> Option<&'static str> {
     None
 }
 
+/// 续跑时「该不该停/该收尾还是继续」的判定结果。渲染成提示里一行，避免每轮都塞完整的
+/// 方法论：无预算上限且进展正常时是 None（不花 token），其它情况只给一条可执行指令。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopAdvice {
+    /// 证据已齐 → 立刻 finish/achieve，不要为用完预算扩大范围
+    FinishNow,
+    /// 预算已用 ≥BUDGET_WARN_PCT%，任务还没收尾 → 优先收尾，确实要更多才 extend
+    WrapUp(&'static str),
+    /// 有预算上限且连续多轮无进展 → 换方案或 block（空转最贵）
+    StallWithBudget(u32),
+}
+
+/// 「什么时候停」的三信号判定：任务完成度 > 预算利用率 > 停滞轮数。
+/// 任务完成度优先——已经能交付就别为了用完预算继续加活（那才是浪费）。
+pub fn stop_advice(st: &GoalState, _now: i64) -> Option<StopAdvice> {
+    if st.lifecycle != L_PURSUING {
+        return None;
+    }
+    let t = active_task_index(st).map(|i| &st.tasks[i]);
+    if let Some(t) = t {
+        let has_task_budget =
+            st.budget.turns_max > 0 || st.budget.tokens_max > 0 || st.budget.minutes_max > 0;
+        let all_evidenced = (1..=t.criteria.len()).all(|n| covered_criteria(t).contains(&n));
+        if has_task_budget && all_evidenced && phases_done(t) {
+            return Some(StopAdvice::FinishNow);
+        }
+    }
+    if let Some(axis) = budget_nearing_limit(st, _now) {
+        return Some(StopAdvice::WrapUp(axis));
+    }
+    let has_budget =
+        st.budget.turns_max > 0 || st.budget.tokens_max > 0 || st.budget.minutes_max > 0;
+    if has_budget && st.turns_since_progress >= STALL_WARN_TURNS {
+        return Some(StopAdvice::StallWithBudget(st.turns_since_progress));
+    }
+    None
+}
+
+/// 预算利用率（纯函数）：各轴 used/max、(used 百分比)、是否按时达成。
+/// 返回 (是否限制了预算, 各轴文本行, 一句话结论)。早停 = 成功达成时 turns 没用完。
+pub fn budget_efficiency_lines(st: &GoalState, now: i64) -> (bool, Vec<String>, String) {
+    let b = &st.budget;
+    let (pt, pk, pm) = budget_pct(st, now);
+    let unlimited = b.turns_max == 0 && b.tokens_max == 0 && b.minutes_max == 0;
+    let axis = |label: &str, used: u64, max: u64, pct: Option<u64>| -> String {
+        if max == 0 {
+            format!("- {label}：{used}/∞（不限）")
+        } else {
+            format!(
+                "- {label}：{used}/{max}（{}%）",
+                pct.map(|p| p.to_string()).unwrap_or_else(|| "0".into())
+            )
+        }
+    };
+    let mut lines = vec![
+        axis("turns", b.turns_used, b.turns_max, pt),
+        axis("tokens", b.tokens_used, b.tokens_max, pk),
+        axis(
+            "minutes",
+            (elapsed_secs(st, now) / 60).max(0) as u64,
+            b.minutes_max,
+            pm,
+        ),
+    ];
+    if let Some(axis_name) = budget_nearing_limit(st, now) {
+        lines.push(format!("- 最紧轴：{axis_name}（已用 ≥{BUDGET_WARN_PCT}%）"));
+    }
+    let exceeded = budget_exhausted_detail(st, now);
+    let finished = st.lifecycle == L_ACHIEVED;
+    let verdict = if finished && b.turns_max > 0 && b.turns_used < b.turns_max {
+        let saved = b.turns_max - b.turns_used;
+        let pct = (saved * 100).div_ceil(b.turns_max);
+        lines.push(format!("- 早停 {saved} 轮（节省 {pct}%）"));
+        format!(
+            "按时达成：在 {}/{b_turns_max} 轮完成，早停 {saved} 轮，没有为用完预算扩大范围。",
+            b.turns_used,
+            b_turns_max = b.turns_max
+        )
+    } else if finished && !unlimited {
+        "按时达成：预算用尽前完成了全部任务。".to_string()
+    } else if finished {
+        "不限预算下完成：建议下次在提示词里给出轮次/token/时长，便于衡量是否空转。".to_string()
+    } else if let Some((axis_name, detail)) = exceeded {
+        format!("预算耗尽（先耗尽 {axis_name}）：{detail}")
+    } else if unlimited {
+        "不限预算：没有上限就无法判断是否空转，可考虑在提示词里加上预算。".to_string()
+    } else {
+        format!(
+            "未完成，预算仍有余量（turns 已用 {}%）：继续推进或收窄范围。",
+            pt.map(|p| p.to_string()).unwrap_or_else(|| "0".into())
+        )
+    };
+    (!unlimited, lines, verdict)
+}
+
+/// 把 StopAdvice 渲染成续跑提示里一行（compact 与完整版共用，措辞保持简短）。
+pub fn stop_advice_line(st: &GoalState, now: i64) -> Option<String> {
+    match stop_advice(st, now)? {
+        StopAdvice::FinishNow => Some(
+            "【预算平衡】当前任务证据已齐：立刻 `vibe-goal finish`，不要为了用完预算扩大范围（做完即停=最省 token，也是用户要的效果）。\n"
+                .to_string(),
+        ),
+        StopAdvice::WrapUp(axis) => Some(format!(
+            "【预算平衡】{axis} 已用 ≥{BUDGET_WARN_PCT}%：优先收尾当前任务（落证据→finish），别开新的大改动；确实还需要更多预算就 `vibe-goal extend --turns/--tokens/--minutes` 并在说明里写清理由。\n"
+        )),
+        StopAdvice::StallWithBudget(n) => Some(format!(
+            "【预算平衡】已连续 {n} 轮无进展且有预算上限：换方案或 `vibe-goal block \"原因\"`，不要用剩余预算重复同样的尝试。\n"
+        )),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 渲染
 // ---------------------------------------------------------------------------
@@ -1888,6 +2205,15 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
     ));
     let done = st.tasks.iter().filter(|t| t.status == "achieved").count();
     out.push_str(&format!("- 任务：{}/{} 完成\n\n", done, st.tasks.len()));
+    {
+        let (_, lines, verdict) = budget_efficiency_lines(st, now);
+        out.push_str("## 预算利用率\n\n");
+        for l in &lines {
+            out.push_str(l);
+            out.push('\n');
+        }
+        out.push_str(&format!("\n结论：{verdict}\n\n"));
+    }
     for (i, t) in st.tasks.iter().enumerate() {
         let mark = match t.status.as_str() {
             "achieved" => "✓",
@@ -2221,7 +2547,9 @@ fn docs_placement_lines(is_task_level: bool, path: &str) -> String {
         path,
         cat = if is_task_level { "按任务类别选目录" } else { "目标级审计归 docs/audits" }
     ));
-    out.push_str("- 禁止把文档平铺在 `docs/` 根；被取代的旧文档移到 `docs/archive/` 而不是原地改写。\n");
+    out.push_str(
+        "- 禁止把文档平铺在 `docs/` 根；被取代的旧文档移到 `docs/archive/` 而不是原地改写。\n",
+    );
     out
 }
 
@@ -2537,6 +2865,14 @@ pub fn render_status(st: &GoalState, now: i64) -> String {
         pct(pm),
         elapsed_secs(st, now) as f64 / 60.0
     ));
+    if !b.origin.is_empty() {
+        let label = match b.origin.as_str() {
+            "prompt" => "从目标文本自动识别（可在 `start --turns/--tokens/--minutes` 覆盖）",
+            "flag" => "start 时显式指定",
+            other => other,
+        };
+        out.push_str(&format!("预算来源：{label}\n"));
+    }
     if let Some(axis) = budget_nearing_limit(st, now) {
         out.push_str(&format!("⚠ 预算将尽（{axis} 已用 ≥{BUDGET_WARN_PCT}%）\n"));
     }
@@ -2837,6 +3173,9 @@ pub(crate) fn compact_prompt(st: &GoalState, now: i64) -> String {
         p.push_str(&format!("；预算将尽({axis})"));
     }
     p.push('\n');
+    if let Some(line) = stop_advice_line(st, now) {
+        p.push_str(&line);
+    }
     let transcript_bytes = std::fs::metadata(&st.transcript_path)
         .map(|m| m.len())
         .unwrap_or(0);
@@ -3064,6 +3403,9 @@ fn continuation_prompt(st: &GoalState, now: i64) -> String {
             ));
         }
     }
+    if let Some(line) = stop_advice_line(st, now) {
+        p.push_str(&line);
+    }
     p.push_str(
         "\n【全自动模式 · 完整推进】不要复述计划/询问/等确认，把当前任务做到可交付：\n\
 调研（读代码/测试，不凭猜）→ 方案（改动点/边界）→ 实现（含错误处理与测试）→ 跑构建/测试 → 自审 → 交付。\n\
@@ -3203,11 +3545,31 @@ fn cmd_plan(dir: &Path, rest: &[String], force: bool) -> Result<i32, String> {
         nudge_no_progress_count: 0,
         compact_prompt: true,
     };
+    // 用户常在目标文本里直接写预算（「迭代 100 轮」「5m tokens」「4 小时」）：
+    // 在这里一次性识别并写入 budget，start 不带参数时沿用，省掉再手动传参。
+    let inferred = infer_budget_text(&st.mission);
+    if inferred.any() {
+        st.budget.turns_max = inferred.turns.unwrap_or(0);
+        st.budget.tokens_max = inferred.tokens.unwrap_or(0);
+        st.budget.minutes_max = inferred.minutes.unwrap_or(0);
+        st.budget.origin = "prompt".into();
+        push_history(
+            &mut st,
+            "budget-inferred",
+            &format!("{}（来源：目标文本）", inferred.summary()),
+        );
+    }
     let m = st.mission.clone();
     push_history(&mut st, "plan-created", &m);
     save_state(dir, &st)?;
     println!("已创建 goal（draft）：{}", st.goal_id);
     println!("目标：{}", st.mission);
+    if inferred.any() {
+        println!(
+            "从目标文本识别到预算：{}（start 不带参数时沿用；显式 --turns/--tokens/--minutes 会覆盖）",
+            inferred.summary()
+        );
+    }
     println!(
         "下一步：用 `vibe-goal task-add` 添加任务，或本命令的规划流程会自动拆分；然后 `vibe-goal approve` 与 `vibe-goal start`。"
     );
@@ -3534,10 +3896,39 @@ fn cmd_start(dir: &Path, rest: &[String]) -> Result<i32, String> {
         return Err("没有任务，先用 `vibe-goal task-add` 添加".into());
     }
     let now = now_secs();
-    // 默认不设上限（0 = 不限），尽可能持久运行；显式 --turns/--tokens/--minutes 才限制
-    st.budget.turns_max = turns.unwrap_or(0);
-    st.budget.tokens_max = tokens.unwrap_or(0);
-    st.budget.minutes_max = minutes.unwrap_or(0);
+    // 预算优先级：显式 --turns/--tokens/--minutes > plan 时从目标文本识别出的预算 > 不设上限。
+    // 沿用识别值时保留 origin=prompt，让 status/报告能说清这个上限是从提示词来的。
+    let explicit = turns.is_some() || tokens.is_some() || minutes.is_some();
+    if explicit {
+        // 逐轴覆盖：只改用户显式给出的轴，未给出的轴仍沿用 plan 识别值。
+        if let Some(v) = turns {
+            st.budget.turns_max = v;
+        }
+        if let Some(v) = tokens {
+            st.budget.tokens_max = v;
+        }
+        if let Some(v) = minutes {
+            st.budget.minutes_max = v;
+        }
+        if st.budget.origin.is_empty() {
+            st.budget.origin = "flag".into();
+        }
+    } else if st.budget.turns_max > 0 || st.budget.tokens_max > 0 || st.budget.minutes_max > 0 {
+        let note = format!(
+            "沿用计划预算（来源：{}）turns≤{} tokens≤{} minutes≤{}",
+            if st.budget.origin.is_empty() {
+                "plan"
+            } else {
+                st.budget.origin.as_str()
+            },
+            st.budget.turns_max,
+            st.budget.tokens_max,
+            st.budget.minutes_max
+        );
+        push_history(&mut st, "budget-inherited", &note);
+    } else {
+        st.budget.origin.clear();
+    }
     st.budget.turns_used = 0;
     st.budget.tokens_used = 0;
     st.budget.started_at = now;
@@ -4822,7 +5213,8 @@ pub fn kickoff_if_pursuing_for(dir: &Path, session_id: &str) -> Option<String> {
         "【vibe-goal 立即开工】{handoff}开始干活。当前任务 {}：{}。直接读代码/改代码/跑命令，\
 不要复述计划、不要询问、不要等确认。完成一条验收标准就 `vibe-goal evidence --criterion N \"…\"`，\
 全部有证据后 `vibe-goal achieve`。{docs}",
-        t.id, t.title,
+        t.id,
+        t.title,
         docs = DOCS_CONVENTION_SHORT.trim_end()
     ))
 }
@@ -6035,6 +6427,15 @@ pub fn render_retro(st: &GoalState, now: i64) -> String {
             st.budget.turns_max.to_string()
         }
     ));
+    {
+        let (_, lines, verdict) = budget_efficiency_lines(st, now);
+        out.push_str("## 预算利用率\n\n");
+        for l in &lines {
+            out.push_str(l);
+            out.push('\n');
+        }
+        out.push_str(&format!("\n结论：{verdict}\n\n"));
+    }
     let done: Vec<&Task> = st.tasks.iter().filter(|t| t.status == "achieved").collect();
     out.push_str("## 做了什么\n\n");
     if done.is_empty() {
@@ -8109,7 +8510,7 @@ allowed-tools: ["Bash(vibe-goal:*)", "Read", "Glob", "Grep", "Bash(git:*)", "Bas
   6. **文档落盘**：过程性产物（report/retro/review/handoff/audit）留在 `.vibe-anchor/goal/sessions/<sid>/`，不进仓库；要进仓库的长期文档放 `docs/<类别>/YYYY-MM-DD-<slug>.md`（plans/audits/design/ops/guides/notes/archive），`docs/` 根只放 `docs/README.md` 索引，禁止平铺；每个新文档补一行索引，被取代的旧文档移到 `docs/archive/`。
 - **plan <目标>**：运行 `vibe-goal plan "<目标>"`，调研仓库后拆成 3~8 个任务并 `task-add`，最后 `goal status` 展示计划；全自动流程可直接 `goal start`。
 - **approve**：运行 `vibe-goal approve`（可选；`start` 会自动 approve draft）。
-- **start ...**：运行 `vibe-goal start --turns ... --tokens ... --minutes ...`（参数原样透传；无参数 = 不设上限）。**start 之后立刻开始干当前任务，不要只复述计划、不要问用户。** 验收门槛：validate 通过只自动记 #1（且需连续通过 2 轮），#2 及以后必须逐条 `goal evidence --criterion N`；`goal achieve` 会同步跑 validate，失败会被拒。
+- **start ...**：运行 `vibe-goal start --turns ... --tokens ... --minutes ...`（参数原样透传；plan 时已从目标文本自动识别预算的，start 无参数就沿用，显式参数逐轴覆盖）。**start 之后立刻开始干当前任务，不要只复述计划、不要问用户。** 验收门槛：validate 通过只自动记 #1（且需连续通过 2 轮），#2 及以后必须逐条 `goal evidence --criterion N`；`goal achieve` 会同步跑 validate，失败会被拒。
 - **status** / **current** / **pause** / **resume** / **abandon** / **clear**：直接运行 `vibe-goal <子命令> ...` 并复述结果。
 - **evidence <说明> [--criterion N]**：运行 `vibe-goal evidence ...`（可一次多组 `--criterion N "说明"` 批量；证据要具体：文件/行号/命令/真实输出，禁止 done/ok/完成 这类敷衍词；也可在回复里写 `<evidence criterion="N" note="..."/>` 标签让 Stop hook 自动记录）。
 - **phase [list|next [--all] [说明]|note <说明>|skip <原因>|reset]**：运行 `vibe-goal phase ...`。当前阶段与要求会在续跑提示最前给出；完成阶段要求后 `goal phase next "说明"` 推进；`next --all` 一次通过所有剩余阶段（review 缺产物会自动生成 review-<task>.md、verify 仍要求 validate 已通过、strict 不放松）；**阶段没走完做到会拒 achieve**。
@@ -8123,6 +8524,10 @@ allowed-tools: ["Bash(vibe-goal:*)", "Read", "Glob", "Grep", "Bash(git:*)", "Bas
 - **block <原因>**：运行 `vibe-goal block "<原因>"`。
 - **extend ...**：运行 `vibe-goal extend ...`。
 - **help** 或空：运行 `vibe-goal help`。
+- **何时停（预算平衡方法论）**：用户常在提示词里自带预算（「迭代 100 轮」「5m tokens」「4 小时」），plan 会自动识别成 turns/tokens/minutes；用户要的是效果，不是把预算烧完。三个信号按优先级判断：
+  1. **任务完成度**：当前任务验收标准证据齐、阶段走完 → 立刻 `finish`，不要为了「把 100 轮用完」继续加活或扩大范围（早停不是偷懒，是交付）；
+  2. **预算利用率**：某轴已用 ≥80% 而任务没收尾 → 优先收尾（落证据→finish），确实还差很多才 `extend` 并写明理由；续跑提示会以【预算平衡】直接给出该做什么；
+  3. **停滞轮数**：有预算上限且连续 5 轮无进展 → 换方案或 `block "原因"`，不要用剩余预算重复同样的尝试；无预算上限的停滞走原有【停滞警告】。
 
 重要：在 goal 处于 pursuing 时（含用户刚发 start 的那一轮），像完整团队一样把任务做完整：
 - 按任务方法论/阶段推进（见续跑提示顶部的【当前阶段 N/M】）；调研 → 方案 → 实现 → 编译 → 测试 → 自审 → 验证 → 回顾，不要只做最小一步就停；
@@ -8431,7 +8836,8 @@ fn help_text() -> &'static str {
   /vibe-goal plan <目标>        创建目标并拆解任务（draft）
   /vibe-goal approve            批准计划（可选；start 会自动 approve draft）
   /vibe-goal start [--turns N] [--tokens N] [--minutes N]
-                                 开始执行（pursuing），Stop hook 自动续跑；无参数=不设上限
+                                 开始执行（pursuing），Stop hook 自动续跑；plan 已从目标文本自动识别预算时，
+                                 无参数沿用该预算（turns≤100 / tokens≤5m / minutes≤4h 这类写法），显式参数逐轴覆盖
   /vibe-goal status | current   查看计划/预算/当前任务/验收标准覆盖（带上下文/rotate 体检）
   /vibe-goal evidence --criterion N "说明" [--criterion M "说明2"]   为验收标准记录证据（可一次多组；需真实锚点；拒绝敷衍与重复）
   /vibe-goal finish [--note 说明]   一站式收尾：自动跑满 validate 连续轮数 → 自动过剩余阶段（含自动生成 review 产物）→ achieve 推进下一任务
@@ -8439,7 +8845,7 @@ fn help_text() -> &'static str {
   /vibe-goal achieve            当前任务验收通过（每条标准都要有证据），切到下一任务
   /vibe-goal block "原因"       当前任务阻塞，切到下一任务或结束
   /vibe-goal pause | resume [--dir D]   暂停 / 恢复（--dir 在非当前目录上操作）
-  /vibe-goal extend [--turns N] [--tokens N] [--minutes N]   调整预算
+  /vibe-goal extend [--turns N] [--tokens N] [--minutes N]   调整预算（收尾阶段确实还差时用，并说明理由）
   /vibe-goal abandon [原因]     放弃（unmet）
   /vibe-goal clear              清除当前目录的 goal 状态
   /vibe-goal rotate             上下文将满：归档旧 transcript + 写 sessions/<session_id>/handoff.md，用干净上下文重建会话（不带 --continue）
@@ -8452,6 +8858,10 @@ fn help_text() -> &'static str {
   /vibe-goal watchdog [--loop] [--auto] [--all]  兜底驱动：默认只处理当前项目；--all 扫描所有项目（仅 timer 兜底用）
   /vibe-goal report [--print]   生成/打印交付报告（.vibe-anchor/goal/sessions/<session_id>/report.md）
   /vibe-goal help               本说明
+
+何时停（预算平衡）：任务完成度优先——证据齐/阶段完就 `finish`，别为用完预算加活（早停=交付）；
+预算某轴 ≥80% 且未收尾则优先收尾，真不够再 extend；有预算上限时连续 5 轮无进展应换方案或 block。
+续跑提示按此三信号给出一行【预算平衡】，无预算且进展正常时不提示（省 token）。
 
 命令行（等价，可直接在终端用）：
   vibe-goal plan "<目标>"
@@ -9879,7 +10289,10 @@ mod tests {
         assert!(rv.contains("[x] #1 c1") && rv.contains("[ ] #2 c2"));
         // 审查记录也给出文档产物位置：过程性产物留会话目录，结论进仓库归 docs/ops（fix 类）
         assert!(rv.contains("## 文档产物位置"), "{rv}");
-        assert!(rv.contains("docs/ops/") && rv.contains("docs/README.md"), "{rv}");
+        assert!(
+            rv.contains("docs/ops/") && rv.contains("docs/README.md"),
+            "{rv}"
+        );
         assert!(rv.contains(".vibe-anchor/goal/sessions"), "{rv}");
         // review 无 note 时列待填
         let rv2 = render_review(&st, &st.tasks[0], dir, "", 100);
@@ -9922,14 +10335,23 @@ mod tests {
         );
         // 交付报告尾部给出归档建议路径
         assert!(rp.contains("## 文档产物位置"), "{rp}");
-        assert!(rp.contains("docs/audits/") && rp.contains("docs/README.md"), "{rp}");
+        assert!(
+            rp.contains("docs/audits/") && rp.contains("docs/README.md"),
+            "{rp}"
+        );
         // 建议路径按任务类别：docs 类任务归 guides，fix 类归 ops
         let mut tk = task_with_criteria(2, 2);
         tk.kind = "docs".into();
         tk.title = "Document the thing".into();
         let sp = docs_suggested_path(&st, Some(&tk), 100);
-        assert!(sp.starts_with("docs/guides/") && sp.ends_with(".md"), "{sp}");
-        assert!(sp.contains("-t1-document-the-thing"), "文件名应带任务 id 与 slug：{sp}");
+        assert!(
+            sp.starts_with("docs/guides/") && sp.ends_with(".md"),
+            "{sp}"
+        );
+        assert!(
+            sp.contains("-t1-document-the-thing"),
+            "文件名应带任务 id 与 slug：{sp}"
+        );
         tk.kind = "fix".into();
         assert!(docs_suggested_path(&st, Some(&tk), 100).starts_with("docs/ops/"));
         assert!(docs_suggested_path(&st, None, 100).starts_with("docs/audits/"));
@@ -10572,7 +10994,11 @@ mod tests {
         for needle in ["docs/<类别>/", "docs/README.md"] {
             assert!(p.contains(needle), "紧凑提示缺少文档约定 `{needle}`：\n{p}");
         }
-        assert!(p.chars().count() < 900, "加了文档约定后紧凑提示过长：{}", p.chars().count());
+        assert!(
+            p.chars().count() < 900,
+            "加了文档约定后紧凑提示过长：{}",
+            p.chars().count()
+        );
         // 不包含完整版才会有的长文（自审清单在 SessionStart 首轮给）
         assert!(!p.contains("【自审清单】"), "{p}");
         assert!(!p.contains("【省 token 规则】"), "{p}");
@@ -12880,8 +13306,15 @@ mod tests {
             "{k}"
         );
         // 开工提示也带走文档落盘约定（紧凑短语版），且不显著膨胀
-        assert!(k.contains("docs/<类别>/") && k.contains("docs/README.md"), "{k}");
-        assert!(k.chars().count() < 1200, "kickoff 过长：{}", k.chars().count());
+        assert!(
+            k.contains("docs/<类别>/") && k.contains("docs/README.md"),
+            "{k}"
+        );
+        assert!(
+            k.chars().count() < 1200,
+            "kickoff 过长：{}",
+            k.chars().count()
+        );
         let kb = kickoff_if_pursuing_for(&dir, "bbbb-2222").unwrap();
         assert!(!kb.contains("sessions/aaaa-1111"), "{kb}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -13376,5 +13809,274 @@ mod tests {
         assert!(help.contains("sessions/<session_id>/audit.json"));
         let slash = SLASH_COMMAND;
         assert!(slash.contains(".vibe-anchor/goal/sessions/<session_id>/audit.json"));
+    }
+    #[test]
+    fn infer_budget_from_prompt_text() {
+        // 中文轮次
+        let b = infer_budget_text("继续迭代 100 轮把 bug 修完");
+        assert_eq!(b.turns, Some(100), "{b:?}");
+        assert_eq!(b.tokens, None);
+        assert_eq!(b.minutes, None);
+        // 英文 iterations + 轮次词混写
+        let b = infer_budget_text("最多跑 50 iterations，剩下的下次再说");
+        assert_eq!(b.turns, Some(50));
+        // token：m / k / 万 / 千
+        let b = infer_budget_text("预算 5m tokens，别超");
+        assert_eq!(b.tokens, Some(5_000_000));
+        let b = infer_budget_text("最多 500k tokens");
+        assert_eq!(b.tokens, Some(500_000));
+        let b = infer_budget_text("花 500 万 token 以内完成");
+        assert_eq!(b.tokens, Some(5_000_000));
+        let b = infer_budget_text("上限 3000 万 tokens");
+        assert_eq!(b.tokens, Some(30_000_000));
+        // 时长：小时 / 分钟 / 天 / 小数
+        let b = infer_budget_text("4h 内完成");
+        assert_eq!(b.minutes, Some(240));
+        let b = infer_budget_text("给我 90 分钟");
+        assert_eq!(b.minutes, Some(90));
+        let b = infer_budget_text("3 天时间够吗");
+        assert_eq!(b.minutes, Some(3 * 24 * 60));
+        let b = infer_budget_text("1.5 小时");
+        assert_eq!(b.minutes, Some(90));
+        // 三轴同写
+        let b = infer_budget_text("100 轮、5m tokens、4 小时，做到可用即可");
+        assert_eq!(
+            (b.turns, b.tokens, b.minutes),
+            (Some(100), Some(5_000_000), Some(240))
+        );
+        // 明确不识别：无数字 / 日期 / 百分比 / 版本号
+        let b = infer_budget_text("要工作多长时间、花多少 token、或者接多少轮次");
+        assert!(!b.any(), "{b:?}");
+        let b = infer_budget_text("vibe-goal 的 2026-12-29 版本，覆盖率 100%");
+        assert!(!b.any(), "日期/百分比不该被当成预算：{b:?}");
+        // 文本里自带的 CLI 参数优先，且按参数解析规则换算
+        let b = infer_budget_text("用 --turns 20 --tokens 2m --minutes 1h 跑");
+        assert_eq!(
+            (b.turns, b.tokens, b.minutes),
+            (Some(20), Some(2_000_000), Some(60))
+        );
+    }
+
+    #[test]
+    fn plan_records_prompt_budget_and_start_inherits() {
+        let dir = std::env::temp_dir().join(format!("va-goal-infer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let v = |items: &[&str]| -> Vec<String> { items.iter().map(|s| s.to_string()).collect() };
+        assert_eq!(
+            run(
+                &dir,
+                &v(&["plan", "迭代 100 轮、5m tokens、4h 完成整活", "--force"])
+            )
+            .unwrap(),
+            0
+        );
+        let st = load_state(&dir).unwrap();
+        assert_eq!(st.budget.turns_max, 100, "plan 应识别轮次预算");
+        assert_eq!(st.budget.tokens_max, 5_000_000, "plan 应识别 token 预算");
+        assert_eq!(st.budget.minutes_max, 240, "plan 应识别时长预算");
+        assert_eq!(st.budget.origin, "prompt", "应记录预算来源");
+        let status = render_status(&st, 1000);
+        assert!(status.contains("来源"), "{status}");
+        // start 不带参数：沿用 plan 识别出的预算
+        assert_eq!(
+            run(
+                &dir,
+                &v(&[
+                    "task-add",
+                    "--title",
+                    "x",
+                    "--criteria",
+                    "a",
+                    "--validate",
+                    "true"
+                ])
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(run(&dir, &v(&["start"])).unwrap(), 0);
+        let st = load_state(&dir).unwrap();
+        assert_eq!(st.budget.turns_max, 100, "start 无参数应沿用提示词预算");
+        assert_eq!(st.budget.tokens_max, 5_000_000);
+        assert_eq!(st.budget.minutes_max, 240);
+        assert_eq!(st.budget.origin, "prompt");
+        // start 显式 --turns：覆盖该轴，其它轴仍沿用在计划里的识别值
+        assert_eq!(
+            run(&dir, &v(&["start", "--force", "--turns", "20"])).unwrap(),
+            0
+        );
+        let st = load_state(&dir).unwrap();
+        assert_eq!(st.budget.turns_max, 20, "显式参数应覆盖识别值");
+        assert_eq!(st.budget.tokens_max, 5_000_000);
+        // 没有预算的目标文本：plan 不设上限
+        assert_eq!(
+            run(&dir, &v(&["plan", "把 README 补全", "--force"])).unwrap(),
+            0
+        );
+        let st = load_state(&dir).unwrap();
+        assert_eq!(
+            (
+                st.budget.turns_max,
+                st.budget.tokens_max,
+                st.budget.minutes_max
+            ),
+            (0, 0, 0)
+        );
+        assert_ne!(st.budget.origin, "prompt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn stop_advice_balances_progress_and_budget() {
+        // 无预算上限 + 正常进展 → 不给任何提示（省 token）
+        let mut st = state_with(task_with_criteria(2, 2));
+        assert_eq!(stop_advice(&st, 1000), None);
+        // 证据齐全 → 立刻 finish，不要为了用完预算扩大范围
+        st.budget.turns_max = 100;
+        for n in 1..=2 {
+            st.tasks[0].evidence.push(Evidence {
+                ts: 0,
+                criterion: n,
+                note: format!("src/goal.rs:{n} 实现并验证"),
+                auto: false,
+            });
+        }
+        assert_eq!(stop_advice(&st, 1000), Some(StopAdvice::FinishNow));
+        // 预算 ≥80% 且任务没做完 → 收尾，别开新的大改动
+        let mut st = state_with(task_with_criteria(2, 2));
+        st.budget = Budget {
+            turns_used: 8,
+            turns_max: 10,
+            started_at: 0,
+            ..Default::default()
+        };
+        assert_eq!(stop_advice(&st, 1000), Some(StopAdvice::WrapUp("turns")));
+        st.budget = Budget {
+            tokens_used: 900,
+            tokens_max: 1000,
+            started_at: 0,
+            ..Default::default()
+        };
+        assert_eq!(stop_advice(&st, 1000), Some(StopAdvice::WrapUp("tokens")));
+        // 停滞 + 有预算上限 → 换方案或 block（预算有限时停滞最贵）
+        let mut st = state_with(task_with_criteria(2, 2));
+        st.budget.turns_max = 100;
+        st.turns_since_progress = STALL_WARN_TURNS;
+        assert_eq!(
+            stop_advice(&st, 1000),
+            Some(StopAdvice::StallWithBudget(STALL_WARN_TURNS))
+        );
+        // 停滞但预算无限 → 走既有停滞提示，不再重复
+        st.budget.turns_max = 0;
+        assert_eq!(stop_advice(&st, 1000), None);
+        // 提示要出现在 compact / 完整版，且无预算时不出现
+        let mut st = state_with(task_with_criteria(2, 2));
+        st.budget = Budget {
+            turns_used: 9,
+            turns_max: 10,
+            started_at: 0,
+            ..Default::default()
+        };
+        let c = compact_prompt(&st, 1000);
+        assert!(c.contains("【预算平衡】"), "{c}");
+        assert!(c.contains("extend"), "应提示 extend：{c}");
+        let f = continuation_prompt(&st, 1000);
+        assert!(f.contains("【预算平衡】"), "{f}");
+        let plain = state_with(task_with_criteria(2, 2));
+        let c0 = compact_prompt(&plain, 1000);
+        assert!(!c0.contains("【预算平衡】"), "无预算不该提示：{c0}");
+    }
+
+    #[test]
+    fn readmes_document_prompt_budget_and_early_stop() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let needles: [(&str, &[&str]); 2] = [
+            (
+                "README.md",
+                &[
+                    "## Budgets",
+                    "**When to stop.**",
+                    "docs/guides/2026-12-29-budget-and-stopping.md",
+                ],
+            ),
+            (
+                "README.zh-CN.md",
+                &[
+                    "## 预算",
+                    "早停",
+                    "docs/guides/2026-12-29-budget-and-stopping.md",
+                ],
+            ),
+        ];
+        for (f, wants) in needles {
+            let text = std::fs::read_to_string(root.join(f)).unwrap();
+            for needle in wants {
+                assert!(text.contains(needle), "{f} 缺少 `{needle}`");
+            }
+        }
+        let changelog = std::fs::read_to_string(root.join("CHANGELOG.md")).unwrap();
+        assert!(
+            changelog.contains("early-stop"),
+            "CHANGELOG 缺少 early-stop 条目"
+        );
+        assert!(
+            changelog.contains("docs/guides/2026-12-29-budget-and-stopping.md")
+                || changelog.contains("origin=prompt"),
+            "CHANGELOG 缺少预算识别条目"
+        );
+    }
+
+    #[test]
+    fn slash_command_and_help_explain_when_to_stop() {
+        for needle in ["何时停", "预算平衡", "早停"] {
+            assert!(SLASH_COMMAND.contains(needle), "斜线命令缺少 `{needle}`");
+            assert!(help_text().contains(needle), "help 缺少 `{needle}`");
+        }
+        // 斜线命令要说明提示词预算会被自动识别
+        assert!(SLASH_COMMAND.contains("自动识别"), "{}", SLASH_COMMAND);
+    }
+    #[test]
+    fn report_and_retro_show_budget_efficiency() {
+        // 有限预算 + 提前达成：要写明利用率与早停省下的比例
+        let mut st = state_with(task_with_criteria(2, 2));
+        st.lifecycle = L_ACHIEVED.into();
+        st.budget = Budget {
+            turns_used: 40,
+            turns_max: 100,
+            tokens_used: 1_200_000,
+            tokens_max: 5_000_000,
+            minutes_max: 240,
+            started_at: 0,
+            ..Default::default()
+        };
+        st.tasks[0].status = "achieved".into();
+        let r = render_report(&st, 7200);
+        assert!(r.contains("## 预算利用率"), "{r}");
+        assert!(r.contains("turns：40/100（40%）"), "{}", r);
+        assert!(r.contains("tokens：1200000/5000000（24%）"), "{}", r);
+        assert!(r.contains("早停 60 轮（节省 60%）"), "{}", r);
+        let retro = render_retro(&st, 7200);
+        assert!(retro.contains("## 预算利用率"), "{retro}");
+        assert!(retro.contains("早停 60 轮（节省 60%）"), "{}", retro);
+        // 无预算上限：明确写「不限」而不是假装百分比
+        let mut st = state_with(task_with_criteria(2, 2));
+        st.lifecycle = L_ACHIEVED.into();
+        st.tasks[0].status = "achieved".into();
+        let r = render_report(&st, 60);
+        assert!(r.contains("不限预算"), "{r}");
+        assert!(!r.contains("早停"), "无上限不该有早停比例：{r}");
+        // 预算耗尽且未达成：指出是哪个轴先耗尽
+        let mut st = state_with(task_with_criteria(2, 2));
+        st.lifecycle = L_BUDGET.into();
+        st.budget = Budget {
+            turns_used: 100,
+            turns_max: 100,
+            started_at: 0,
+            ..Default::default()
+        };
+        let r = render_report(&st, 600);
+        assert!(r.contains("turns：100/100（100%）"), "{}", r);
+        assert!(r.contains("耗尽"), "应提示耗尽轴：{}", r);
+        assert!(!r.contains("早停"), "未达成不该写早停：{r}");
     }
 }

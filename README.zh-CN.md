@@ -91,6 +91,17 @@ vibe-goal finish
 
 任一轴耗尽 → `budget-limited`；`goal extend` 追加预算并重新评估。`status` 与续跑提示显示三轴百分比，≥80% 给出警告。
 
+**提示词里写过的预算会自动识别。** `goal plan` 会扫描目标文本：`100 轮`、`5m tokens`、`4 小时`、
+`500 万 token`、`1.5 小时` 这类写法直接变成 turns/tokens/minutes（来源记 `prompt`），`goal start`
+不带参数就沿用，显式 `--turns/--tokens/--minutes` 逐轴覆盖。详见
+[docs/guides/2026-12-29-budget-and-stopping.md](docs/guides/2026-12-29-budget-and-stopping.md)。
+
+**何时停。** 早停是交付，不是偷懒——把剩余预算花在没人要的工作上才是浪费。续跑提示按三个信号
+依次判断：(1) 当前任务证据齐且阶段完成 → 立刻 `finish`；(2) 某轴 ≥80% 而任务没收尾 → 先收尾，
+确实不够才 `extend` 并说明理由；(3) 有预算上限且连续 ≥5 轮无进展 → 换方案或 `block`。无预算且
+进展正常时不输出任何提示（零额外 token）。`report` 与达成时的 `retro.md` 有「## 预算利用率」段，
+写明早停收益（如「早停 60 轮（节省 60%）」）。
+
 ## 证据与 validate 门禁
 
 - 每条验收标准都需要证据：`goal evidence --criterion N "说明"`（一条命令可带多组 `--criterion N "说明"`）或在回复里写 `<evidence criterion="N" note="..."/>` 标签（Stop hook 自动记录，0 次 CLI 调用）。

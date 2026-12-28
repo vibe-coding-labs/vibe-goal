@@ -7,6 +7,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- Prompt-stated budgets: `goal plan` recognises rounds / tokens / duration written in the goal text
+  (`100 轮`, `5m tokens`, `4 小时`, `500 万 token`, `1.5 hours`, embedded `--turns/--tokens/--minutes`)
+  and records them with `origin=prompt`; `start` without flags inherits them, explicit flags override
+  one axis at a time. `status` shows where the budget came from.
+- "When to stop" balancing: `stop_advice` ranks task completion > budget utilisation (≥80%) >
+  stalled turns, emitting one `【预算平衡】` line in both continuation prompts (nothing when there is
+  no budget and progress is healthy); `report` and `retro.md` gained a **budget utilisation** section
+  with the early-stop saving. Method written into the `/vibe-goal` slash command, `help` and
+  `docs/guides/2026-12-29-budget-and-stopping.md`.
 - Multi-CLI isolation analysis: the session-isolation chain is documented end to end and compared against Codex CLI (same Stop/SessionStart payload shape, verified on 0.153.4), Gemini CLI, Qwen Code, OpenCode and Cursor CLI/Aider. The plan is protocol-family based (Codex/Qwen reusable, Gemini translated, OpenCode plugin shim, no-hook CLIs stay tmux-level) rather than one adapter per tool. See [vibe-anchor docs/audits/2026-12-29-session-isolation.md](https://github.com/vibe-coding-labs/vibe-anchor/blob/main/docs/audits/2026-12-29-session-isolation.md).
 
 

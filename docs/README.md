@@ -1,0 +1,18 @@
+# 文档索引
+
+长期文档按类别归档，每篇一个文件、命名 `YYYY-MM-DD-<slug>.md`；`docs/` 根只放本索引。
+过程性产物（report / retro / review / handoff / audit）留在 `.vibe-anchor/`，不进仓库。
+
+| 类别 | 用途 |
+|---|---|
+| `guides/` | 面向使用者的操作与方法说明 |
+| `design/` | 设计决策与机制说明 |
+| `audits/` | 审查、对比与发现记录 |
+| `plans/` | 实施计划 |
+| `ops/` | 发布、运维与部署 |
+| `notes/` | 会议/临时笔记 |
+| `archive/` | 被取代的历史文档 |
+
+## guides
+
+- [2026-12-29 预算识别与「何时停」方法论](guides/2026-12-29-budget-and-stopping.md) — 提示词预算如何自动识别成 goal 预算，以及任务完成度/预算利用率/停滞后该怎么继续或收尾。

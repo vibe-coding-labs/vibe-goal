@@ -91,6 +91,20 @@ Three independent dimensions, `0` = unlimited:
 
 Any axis exhausted → `budget-limited`; `goal extend` adds budget and re-evaluates. `status` and continuation prompts show all three percentages and warn at ≥80%.
 
+**Your prompt already states the budget.** `goal plan` scans the goal text, so `100 rounds`,
+`5m tokens`, `4 hours`, `500 万 token` or `1.5 hours` become turns/tokens/minutes automatically
+(origin recorded as `prompt`); a plain `goal start` inherits them and explicit
+`--turns/--tokens/--minutes` override one axis at a time. See
+[docs/guides/2026-12-29-budget-and-stopping.md](docs/guides/2026-12-29-budget-and-stopping.md).
+
+**When to stop.** Finishing early is delivery, not laziness — burning the remaining budget on
+nobody's work is the real waste. Continuation prompts decide by three signals, in order:
+(1) current task evidenced + phases done → `finish` immediately; (2) an axis ≥80% while the task
+is unfinished → wrap up first, `extend` only with a stated reason; (3) ≥5 turns without progress
+under a limited budget → change approach or `block`. With no budget and healthy progress, nothing
+is printed (zero extra tokens). `report` and `retro.md` show a **budget utilisation** section with
+the early-stop saving (`early-stopped 60 turns (60% saved)`).
+
 ## Evidence and validation gates
 
 - Every acceptance criterion needs evidence: `goal evidence --criterion N "note"` (can pass several `--criterion N "note"` pairs in one call) or `<evidence criterion="N" note="..."/>` tags in the reply (the Stop hook records them with zero CLI calls).
