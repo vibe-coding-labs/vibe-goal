@@ -60,6 +60,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   from the test executable to the target profile directory, so `cargo test --release`
   passes whether cargo places the test harness in `target/<profile>/deps/` or
   `target/<profile>/build/<pkg>/<hash>/out/` (as newer toolchains do).
+- `watchdog` compares project directories physically as well as literally: on macOS
+  `/var` is a symlink to `/private/var`, so `goal watchdog` (whose `current_dir()` is the
+  resolved path) matched none of the registry records holding the user-typed path and
+  drove nothing. The scope check, pane `@va_dir` checks and the registry-mismatch guard
+  now resolve symlinks/`..` before deciding a record belongs to another project.
 - Same-project Claude Code sessions no longer share one goal state: hooks
   (`hook`, `session-start`), CLI commands, `clear`, `rotate`, `kickoff`,
   `human-attach`, `human-detach` and `watchdog` now read/write/drive only the
