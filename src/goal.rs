@@ -11983,7 +11983,7 @@ mod tests {
         save_state(&b, &sb).unwrap();
         // 构造一个指向 B 的 transcript_path（projects/<slug>/x.jsonl）
         let slug_b = b.to_string_lossy().replace('/', "-");
-        let fake_tp = format!("/home/cc11001100/.claude/projects/{slug_b}/{}.jsonl", "sid");
+        let fake_tp = format!("/home/u/.claude/projects/{slug_b}/{}.jsonl", "sid");
         let input = HookInput {
             cwd: sub.to_string_lossy().to_string(),
             transcript_path: fake_tp,

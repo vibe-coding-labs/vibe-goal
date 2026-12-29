@@ -105,7 +105,7 @@ install_release() {
   if [ "$VERSION" = "latest" ]; then
     local url
     url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest")" ||
-      die "无法解析最新 release 版本（私有仓库请设置 GH_TOKEN 或改用 source 模式）"
+      die "无法解析最新 release 版本（尚无 Release 时请用 VIBE_GOAL_MODE=source 从源码构建）"
     asset_tag="${url##*/}"
     case "$asset_tag" in v[0-9]*) ;; *) die "无法解析最新 release tag（$url）" ;; esac
   else

@@ -20,7 +20,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
 - Initial extraction from `vibe-anchor` as a standalone `vibe-goal` binary and
-  repository (private preview).
+  repository.
 - Goal engine: plan, task phases/methodologies, turns/tokens/minutes budgets,
   evidence per acceptance criterion, validate rounds, Stop hook continuation,
   SessionStart injection, rotate/handoff and watchdog recovery.
