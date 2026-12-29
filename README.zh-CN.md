@@ -43,6 +43,20 @@
 3. 确认 `vibe-goal --version` 与 `vibe-goal status` 可用。
 ```
 
+### 预编译二进制（无需 Rust 工具链）
+
+每个 tag 的 Release 都附带 `x86_64`/`aarch64` Linux 与 macOS 的 `tar.gz` 包和 `SHA256SUMS`。
+脚本不在源码树里时 `install.sh` 自动走 `release` 模式：解析最新 tag、下载对应平台的包、
+按 `SHA256SUMS` 校验后安装二进制。
+
+```bash
+curl -fsSLO https://github.com/vibe-coding-labs/vibe-goal/releases/latest/download/install.sh
+VIBE_GOAL_MODE=release bash install.sh
+```
+
+用 `VIBE_GOAL_VERSION=v0.1.0` 固定版本；Release 列表见
+<https://github.com/vibe-coding-labs/vibe-goal/releases>。
+
 ### 从源码安装
 
 ```bash

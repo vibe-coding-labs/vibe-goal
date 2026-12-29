@@ -43,6 +43,21 @@ Install vibe-goal on this machine for me.
 3. Confirm `vibe-goal --version` and `vibe-goal status` work.
 ```
 
+### Prebuilt binaries (no Rust toolchain needed)
+
+Every tagged release ships `tar.gz` bundles for `x86_64`/`aarch64` Linux and macOS plus
+a `SHA256SUMS` file. `install.sh` runs in `release` mode when it does not sit in a source
+tree: it resolves the latest tag, downloads the bundle for your platform, verifies it
+against `SHA256SUMS` and installs the binary.
+
+```bash
+curl -fsSLO https://github.com/vibe-coding-labs/vibe-goal/releases/latest/download/install.sh
+VIBE_GOAL_MODE=release bash install.sh
+```
+
+Pin a version with `VIBE_GOAL_VERSION=v0.1.0`; releases are listed at
+<https://github.com/vibe-coding-labs/vibe-goal/releases>.
+
 ### From source
 
 ```bash
