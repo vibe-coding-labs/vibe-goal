@@ -1,6 +1,7 @@
 # vibe-goal
 
 [![CI](https://github.com/vibe-coding-labs/vibe-goal/actions/workflows/ci.yml/badge.svg)](https://github.com/vibe-coding-labs/vibe-goal/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/vibe-coding-labs/vibe-goal)](https://github.com/vibe-coding-labs/vibe-goal/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 **为 Claude Code 提供目标驱动的持续执行能力** —— 把目标拆解为可验收任务，按 turns / tokens / 分钟三轴限制预算，每条验收标准都要有真实证据，用 Stop hook 自动续跑、用 watchdog 兜底恢复。
@@ -23,6 +24,13 @@
 ### 其他 AI CLI
 
 目前 `install` 只为 Claude Code 接线（写 `~/.claude/settings.json`）。隔离模型本身与 CLI 无关：会话身份优先取 hook payload 的 `session_id`，其次取 `CLAUDE_CODE_SESSION_ID`，所有状态文件都按规范化后的会话 ID 归档。Codex CLI 的 `$CODEX_HOME/hooks.json` 使用同构的 Stop/SessionStart payload（已用 Codex CLI 0.153.4 实测：`decision:"block"` 能续跑、SessionStart 的 `additionalContext` 能进模型上下文、`codex resume` 保持同一会话 ID），所以 Codex 支持是「写 install 目标 + hook 信任」的步骤，不是重写；Gemini CLI 与 Qwen Code 需要翻译响应字段，OpenCode 需要插件 shim。逐环审计链路、对比表与按协议族的适配方案见 [vibe-anchor 的 docs/audits/2026-12-29-session-isolation.md](https://github.com/vibe-coding-labs/vibe-anchor/blob/main/docs/audits/2026-12-29-session-isolation.md)。
+
+## 问题反馈、贡献与安全
+
+- 发现 bug 或想要新功能：用仓库自带 issue 模板提交，模板会要版本、操作系统、AI CLI 和状态文件片段（请去掉敏感内容）。
+- 想贡献代码：先读 [CONTRIBUTING.md](CONTRIBUTING.md)；`main` 受 CI 保护（Linux/macOS 上跑 fmt、clippy、测试）。
+- 发现安全漏洞：按 [SECURITY.md](SECURITY.md) 私下报告，不要开公开 issue。
+- 社区行为准则见 [Code of Conduct](CODE_OF_CONDUCT.md)。
 
 ## 安装
 
@@ -192,11 +200,18 @@ state 读写持 `state.lock`（flock），锁内读-改-写；慢 validate 在�
 ## 开发
 
 ```bash
-cargo fmt --check
+cargo fmt --all -- --check
 cargo clippy --all-targets
-cargo test --release --offline
-cargo build --release
+cargo test --release --locked
+cargo build --release --locked
 ```
+
+仓库级守卫随 `cargo test` 一起跑：
+
+- `tests/docs_layout.rs`：保证 `docs/` 按类别归档（根目录只有索引、日期 slug、每篇都进索引）。
+- `tests/public_hygiene.rs`：工作区文件或提交身份里出现凭据形态、内网/回环 IP、个人邮箱或用户名、内部仓库措辞就失败。
+
+行为变更要带测试；完整清单与长期文档的存放规则见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ## 许可证
 

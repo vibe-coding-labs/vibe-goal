@@ -7,6 +7,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- Open-source collaboration surface: `CONTRIBUTING.md`, `SECURITY.md`,
+  `CODE_OF_CONDUCT.md`, a pull-request template and issue templates
+  (`bug_report.yml`, `feature_request.yml`, `config.yml`). Both READMEs gained an
+  "Issues, contributions and security" section and link to these documents; a
+  unit test now also asserts README.md and README.zh-CN.md keep the same number of
+  top-level sections.
+- `tests/public_hygiene.rs` guard: fails when tracked files or commit identities
+  contain credential shapes, internal/loopback IP literals, a personal
+  email/username or internal-repository wording.
 - Prompt-stated budgets: `goal plan` recognises rounds / tokens / duration written in the goal text
   (`100 轮`, `5m tokens`, `4 小时`, `500 万 token`, `1.5 hours`, embedded `--turns/--tokens/--minutes`)
   and records them with `origin=prompt`; `start` without flags inherits them, explicit flags override

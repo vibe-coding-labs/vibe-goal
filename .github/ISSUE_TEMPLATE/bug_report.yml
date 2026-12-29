@@ -1,0 +1,48 @@
+name: Bug report
+description: Something in vibe-goal behaves wrong (plan, start, evidence, hooks, rotate, watchdog)
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Please remove secrets and personal paths from
+        pasted state files before submitting.
+  - type: input
+    id: version
+    attributes:
+      label: vibe-goal version
+      description: Output of `vibe-goal --version`
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: OS
+      options:
+        - Linux x86_64
+        - Linux aarch64
+        - macOS arm64
+        - macOS x86_64
+        - Other (describe below)
+    validations:
+      required: true
+  - type: input
+    id: cli
+    attributes:
+      label: AI CLI and version
+      description: e.g. Claude Code 2.x, Codex CLI 0.153.4, Gemini CLI, Qwen Code
+    validations:
+      required: false
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Exact commands (plan / task-add / start / phase / evidence ...) and the relevant `state.json` excerpt.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs actual behaviour
+    validations:
+      required: true

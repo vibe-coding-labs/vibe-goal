@@ -6,7 +6,7 @@ description = "Goal-driven autonomous execution for Claude Code: plan, task phas
 license = "MIT"
 repository = "https://github.com/vibe-coding-labs/vibe-goal"
 readme = "README.md"
-keywords = ["claude-code", "ai-agent", "goal", "workflow", "cli"]
+keywords = ["claude-code", "ai-agent", "ai-coding-cli", "goal-mode", "workflow"]
 categories = ["command-line-utilities", "development-tools"]
 
 [[bin]]

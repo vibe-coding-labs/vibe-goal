@@ -1,6 +1,7 @@
 # vibe-goal
 
 [![CI](https://github.com/vibe-coding-labs/vibe-goal/actions/workflows/ci.yml/badge.svg)](https://github.com/vibe-coding-labs/vibe-goal/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/vibe-coding-labs/vibe-goal)](https://github.com/vibe-coding-labs/vibe-goal/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 **Goal-driven autonomous execution for Claude Code** — decompose a goal into tasks, enforce budgets (turns / tokens / minutes), require evidence for every acceptance criterion, and keep the session running with Stop hooks and a watchdog.
@@ -23,6 +24,13 @@ State lives in the project directory under `.vibe-anchor/goal/sessions/<session_
 ### Other AI CLIs
 
 Hooks are wired for Claude Code today (`install` writes `~/.claude/settings.json`). The isolation model itself is CLI-agnostic: session identity comes from the hook payload first (`session_id`), then from `CLAUDE_CODE_SESSION_ID`, and every state file is keyed by that normalized id. Codex CLI's `$CODEX_HOME/hooks.json` uses the same Stop/SessionStart payload shape (verified against Codex CLI 0.153.4: `decision: "block"` continues the turn, `SessionStart` `additionalContext` reaches the model, `codex resume` keeps the same session id), so Codex support is an install-target and hook-trust step rather than a rewrite; Gemini CLI and Qwen Code need their response fields translated, and OpenCode needs a plugin shim. The full audited chain, the comparison table and the per-family adaptation plan live in [vibe-anchor docs/audits/2026-12-29-session-isolation.md](https://github.com/vibe-coding-labs/vibe-anchor/blob/main/docs/audits/2026-12-29-session-isolation.md).
+
+## Issues, contributions and security
+
+- Found a bug or want a feature? Open an issue with the provided templates — they ask for the version, OS, AI CLI and the state file excerpt (redacted).
+- Want to send code? Read [CONTRIBUTING.md](CONTRIBUTING.md); `main` is protected by CI (fmt, clippy, tests on Linux and macOS).
+- Found a vulnerability? Report it privately through [SECURITY.md](SECURITY.md) — never in a public issue.
+- Community expectations are in the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Install
 
@@ -195,11 +203,18 @@ State reads/writes hold `state.lock` (flock) with read-modify-write inside the l
 ## Development
 
 ```bash
-cargo fmt --check
+cargo fmt --all -- --check
 cargo clippy --all-targets
-cargo test --release --offline
-cargo build --release
+cargo test --release --locked
+cargo build --release --locked
 ```
+
+Repository-level guards run inside `cargo test`:
+
+- `tests/docs_layout.rs` keeps `docs/` category-organised (index-only root, dated slugs, every doc linked).
+- `tests/public_hygiene.rs` fails when tracked files or commit identities contain credential shapes, internal/loopback IPs, personal email/username or internal-repository wording.
+
+Behaviour changes need a test; see [CONTRIBUTING.md](CONTRIBUTING.md) for the full checklist and where long-lived documents go.
 
 ## License
 

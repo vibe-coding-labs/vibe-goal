@@ -10939,6 +10939,10 @@ mod tests {
                 "https://github.com/vibe-coding-labs/vibe-goal",
             ),
             ("vibe-anchor", "vibe-anchor"),
+            // 开源协作文档：README 必须链到 CONTRIBUTING/SECURITY/CODE_OF_CONDUCT。
+            ("CONTRIBUTING.md", "CONTRIBUTING.md"),
+            ("SECURITY.md", "SECURITY.md"),
+            ("CODE_OF_CONDUCT.md", "Code of Conduct"),
         ];
         for (en_needle, zh_needle) in pairs {
             assert!(en.contains(en_needle), "English README 缺: {en_needle}");
@@ -10949,6 +10953,11 @@ mod tests {
         let zh_h2 = zh.lines().filter(|l| l.starts_with("## ")).count();
         assert!(en_h2 >= 8, "English README 章节过少: {en_h2}");
         assert!(zh_h2 >= 8, "中文 README 章节过少: {zh_h2}");
+        // 中英文 README 的顶层章节标题必须一一对应：英文标题数 == 中文标题数。
+        assert_eq!(
+            en_h2, zh_h2,
+            "README 与 README.zh-CN 章节数不一致：{en_h2} vs {zh_h2}（中英必须同步）"
+        );
     }
 
     #[test]
