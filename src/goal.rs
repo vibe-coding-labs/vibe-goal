@@ -996,8 +996,26 @@ pub(crate) fn watchdog_rec_rank(
 }
 
 /// 纯逻辑：watchdog 是否处理某条 registry 记录（默认只看本投影目录）。
+/// 除逐字节相等外还认「物理解析后同一目录」：macOS 上 `/var` 是指向 `/private/var`
+/// 的 symlink，子进程 `current_dir()` 会给出 `/private/var/...` 而 registry 记录里
+/// 存的多是用户输入的 `/var/...`，只比字符串会两边都判成他项目、各自空转。
 pub(crate) fn watchdog_record_in_scope(rec_dir: &str, self_dir: &str, all_projects: bool) -> bool {
-    all_projects || rec_dir == self_dir
+    all_projects || same_dir(rec_dir, self_dir)
+}
+
+fn same_dir(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    // 归一化（去尾斜杠/`..`）后再比，再退一步按 canonicalize 比（目录不存在时用原值）。
+    let na = crate::util::normalize_abs(a).unwrap_or_else(|_| PathBuf::from(a));
+    let nb = crate::util::normalize_abs(b).unwrap_or_else(|_| PathBuf::from(b));
+    if na == nb {
+        return true;
+    }
+    let ca = std::fs::canonicalize(&na).unwrap_or_else(|_| na.clone());
+    let cb = std::fs::canonicalize(&nb).unwrap_or_else(|_| nb.clone());
+    ca == cb
 }
 
 /// `--dir <路径>` 参数（pause/resume/status 等需要在指定项目目录上操作时用）。
@@ -5371,20 +5389,20 @@ fn watchdog_resolve_target(
     let pane: Option<&crate::tmux::PaneInfo> = if !bound.is_empty() {
         panes
             .iter()
-            .find(|p| p.session == bound && (p.va_dir.is_empty() || p.va_dir == dir_str))
+            .find(|p| p.session == bound && (p.va_dir.is_empty() || same_dir(&p.va_dir, dir_str)))
     } else {
         panes
             .iter()
             .find(|p| {
                 p.session == rec_session
-                    && (p.va_dir.is_empty() || p.va_dir == dir_str)
+                    && (p.va_dir.is_empty() || same_dir(&p.va_dir, dir_str))
                     && crate::util::proc_session_id(p.pane_pid)
                         .map(|ps| ps.is_empty() || ps == sid)
                         .unwrap_or(true)
             })
             .or_else(|| {
                 panes.iter().find(|p| {
-                    (p.va_dir.is_empty() || p.va_dir == dir_str)
+                    (p.va_dir.is_empty() || same_dir(&p.va_dir, dir_str))
                         && crate::util::proc_session_id(p.pane_pid)
                             .map(|ps| ps == sid)
                             .unwrap_or(false)
@@ -5473,7 +5491,7 @@ fn cmd_watchdog(dir: &Path, rest: &[String]) -> Result<i32, String> {
             // 记录与 tmux 实际目录不一致（并发覆盖/重建残留）：整条记录跳过，不做跨项目操作。
             if let Some(p) = panes.iter().find(|p| p.session == rec.session)
                 && !p.va_dir.is_empty()
-                && p.va_dir != rec.dir
+                && !same_dir(&p.va_dir, &rec.dir)
             {
                 continue;
             }
@@ -11968,6 +11986,42 @@ mod tests {
         assert!(watchdog_record_in_scope("/proj/b", "/proj/a", true));
         // 不存在的自项目目录不会误匹配别项目
         assert!(!watchdog_record_in_scope("/proj/a/sub", "/proj/a", false));
+        // 词法归一化后同一目录（尾斜杠 / 重复斜杠）算同一项目
+        assert!(watchdog_record_in_scope("/proj/a/", "/proj/a", false));
+        assert!(watchdog_record_in_scope("/proj//a", "/proj/a", false));
+        assert!(watchdog_record_in_scope("/proj/a/.", "/proj/a", false));
+    }
+
+    #[test]
+    fn watchdog_scope_resolves_symlinked_dir() {
+        // macOS：`/var/folders/...` 是 `/private/var/folders/...` 的 symlink。
+        // 子进程 current_dir() 给出物理解析后的路径，registry 里存的是用户输入的
+        // 未解析路径 —— 旧实现只比字符串，两边会互相判成「别的项目」而空转。
+        let root = std::env::temp_dir().join(format!("vg-scopedir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let real = root.join("real");
+        let link = root.join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        #[cfg(not(unix))]
+        std::fs::create_dir_all(&link).unwrap();
+        let real_s = real.to_string_lossy().to_string();
+        let link_s = link.to_string_lossy().to_string();
+        assert!(
+            watchdog_record_in_scope(&link_s, &real_s, false),
+            "symlink 与目标应视为同一目录"
+        );
+        assert!(watchdog_record_in_scope(&real_s, &link_s, false));
+        // 子目录仍然要排除，symlink 解析不能把范围放宽到整棵子树之外的东西
+        let sub = real.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert!(!watchdog_record_in_scope(
+            &sub.to_string_lossy(),
+            &real_s,
+            false
+        ));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
