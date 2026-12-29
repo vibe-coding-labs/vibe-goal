@@ -74,7 +74,7 @@ rules below (CI runs it), so a misplaced file fails the build instead of driftin
 The repository is public, so the working tree **and** the commit history are
 world-readable. `tests/public_hygiene.rs` fails the build when it finds credential
 shapes, internal/loopback IP literals, a personal email domain or username, or
-"private repository" wording in tracked files or commit identities. Keep test
+internal-only repository wording in tracked files or commit identities. Keep test
 fixtures on placeholder paths (`/home/u`, `/home/x`) and never commit real
 tokens, keys or internal hostnames.
 
