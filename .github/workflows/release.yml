@@ -14,6 +14,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
+      # 构建溯源证明（attest-build-provenance）只对公开仓库开放：私有仓库下该步骤
+      # 会以「Feature not available for the <org> organization」失败并拖垮整条发布。
+      # 权限照授，步骤按仓库可见性跳过；仓库转公开后的下一次打 tag 即自动启用。
       id-token: write
       attestations: write
     strategy:
@@ -73,6 +76,9 @@ jobs:
           ls -lh "dist/${name}.tar.gz"
 
       - name: Attest build provenance
+        # 仅公开仓库：GitHub 对私有仓库的 attestation 返回
+        # "Feature not available for the <org> organization"。
+        if: github.repository_visibility == 'public'
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: dist/vibe-goal-*.tar.gz
