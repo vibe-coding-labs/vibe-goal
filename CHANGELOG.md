@@ -56,6 +56,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- CI: the watchdog end-to-end test now locates the built `vibe-goal` CLI by walking up
+  from the test executable to the target profile directory, so `cargo test --release`
+  passes whether cargo places the test harness in `target/<profile>/deps/` or
+  `target/<profile>/build/<pkg>/<hash>/out/` (as newer toolchains do).
 - Same-project Claude Code sessions no longer share one goal state: hooks
   (`hook`, `session-start`), CLI commands, `clear`, `rotate`, `kickoff`,
   `human-attach`, `human-detach` and `watchdog` now read/write/drive only the

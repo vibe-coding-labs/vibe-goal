@@ -2426,7 +2426,7 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
     out.push_str(
         "| 任务 | 状态 | 验收覆盖 | 证据条 | validate | 完成方式 |\n|---|---|---|---|---|---|\n",
     );
-    for (i, t) in st.tasks.iter().enumerate() {
+    for t in st.tasks.iter() {
         let cov = if t.criteria.is_empty() {
             "（无标准）".to_string()
         } else {
@@ -4190,7 +4190,6 @@ fn cmd_evidence(dir: &Path, rest: &[String]) -> Result<i32, String> {
             "--criterion" | "--c" => {
                 if cur_crit.is_some() || !cur_notes.is_empty() {
                     groups.push((cur_crit.unwrap_or(0), std::mem::take(&mut cur_notes)));
-                    cur_crit = None;
                 }
                 i += 1;
                 cur_crit = Some(
@@ -9744,7 +9743,7 @@ mod tests {
             .is_ok()
         );
         // 命令/输出类锚点（无路径）也可接受
-        let mut t2 = task_with_criteria(1, 2);
+        let t2 = task_with_criteria(1, 2);
         assert!(
             validate_evidence_entry(
                 &t2,
@@ -13388,6 +13387,68 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 从测试二进制路径出发，找到同一 target 目录下已构建的 vibe-goal CLI。
+    ///
+    /// cargo 把测试可执行文件放在两类位置：`target/<profile>/deps/` 或
+    /// `target/<profile>/build/<pkg>/<hash>/out/`。target 目录本身不一定有 `deps/`
+    /// （较新的 cargo 在树外 target 下根本不建它），所以不能靠 `deps/`+`build/` 判归属，
+    /// 而是逐级向上直到找到含 `release/` 或 `debug/` 的 target 根（或目录名就叫
+    /// `release|debug`），再取其中 `<profile>/vibe-goal`。找不到返回 None，由调用方报错。
+    fn cli_binary_near(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+        let mut dir = exe.parent();
+        while let Some(d) = dir {
+            let name = d.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name == "release" || name == "debug" {
+                let bin = d.join("vibe-goal");
+                if bin.is_file() {
+                    return Some(bin);
+                }
+            }
+            for prof in ["release", "debug"] {
+                let bin = d.join(prof).join("vibe-goal");
+                if bin.is_file() {
+                    return Some(bin);
+                }
+            }
+            dir = d.parent();
+        }
+        None
+    }
+
+    #[test]
+    fn cli_binary_near_handles_deps_and_build_out_layouts() {
+        // 两种 cargo 测试可执行文件位置都要能找到同一 profile 目录下的 CLI。
+        let root = std::env::temp_dir().join(format!("vg-clibin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // 形态一：target/release/deps/<test>，target 根下有 release/。
+        let prof = root.join("release");
+        std::fs::create_dir_all(prof.join("deps")).unwrap();
+        std::fs::write(prof.join("vibe-goal"), b"#!/bin/sh\n").unwrap();
+        let from_deps = prof.join("deps/vibe_goal-abc");
+        assert_eq!(cli_binary_near(&from_deps), Some(prof.join("vibe-goal")));
+        // 形态二：target/release/build/pkg/hash/out/<test>（目录名直接是 release）。
+        std::fs::create_dir_all(prof.join("build/pkg/hash/out")).unwrap();
+        let from_out = prof.join("build/pkg/hash/out/vibe_goal-abc");
+        assert_eq!(cli_binary_near(&from_out), Some(prof.join("vibe-goal")));
+        // 形态三：CI 的树外形态 —— 测试文件在 target/release/build/.../out/，但 target
+        // 目录下只有 release/ 一个子目录（没有 deps/）。
+        let root3 = std::env::temp_dir().join(format!("vg-clibin3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root3);
+        let tout = root3.join("target");
+        std::fs::create_dir_all(tout.join("release/build/vibe-goal/abc/out")).unwrap();
+        std::fs::write(tout.join("release/vibe-goal"), b"#!/bin/sh\n").unwrap();
+        let ci_test = tout.join("release/build/vibe-goal/abc/out/vibe_goal-abc");
+        assert_eq!(
+            cli_binary_near(&ci_test),
+            Some(tout.join("release/vibe-goal"))
+        );
+        // CLI 缺失时返回 None，不误报。
+        std::fs::remove_file(tout.join("release/vibe-goal")).unwrap();
+        assert_eq!(cli_binary_near(&ci_test), None);
+        let _ = std::fs::remove_dir_all(&root3);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn watchdog_simultaneously_drives_two_sessions_in_same_dir() {
         // 真命令行端到端：watchdog 在 tick 级同时驱动同目录两个 pursuing 会话，
@@ -13465,18 +13526,10 @@ mod tests {
         .ok();
         // 用 VIBE_ANCHOR_STATE_DIR + PATH 临时环境跑子进程（release 二进制已随测试构建）。
         let exe = std::env::current_exe().unwrap();
-        // current_exe 是测试二进制，不是 vibe-goal CLI；从目标目录找同目录的 vibe-goal
-        let target_dir = exe.parent().and_then(|p| p.parent());
-        let target_bin = target_dir
-            .map(|p| p.join("vibe-goal"))
-            .filter(|p| p.is_file())
-            .or_else(|| {
-                // debug 测试二进制旁边可能没构建 debug CLI；回退到同 target 下的 release 产物。
-                target_dir
-                    .and_then(|p| p.parent())
-                    .map(|p| p.join("release").join("vibe-goal"))
-                    .filter(|p| p.is_file())
-            });
+        // current_exe 是测试二进制，不是 vibe-goal CLI；从它所在路径向上找到
+        // target/<profile> 目录，再取该目录下的 vibe-goal（新版 cargo 会把单测可执行
+        // 文件放进 target/<profile>/build/<pkg>/<hash>/out/，不能只看 exe 的上级目录）。
+        let target_bin = cli_binary_near(&exe);
         if let Some(tb) = target_bin {
             let st_dir = root.join("state");
             std::fs::create_dir_all(&st_dir).unwrap();
@@ -13506,7 +13559,25 @@ mod tests {
                         String::from_utf8_lossy(&out.stdout)
                     )
                 });
-            let arr = js.as_array().expect("多会话应返回数组");
+            let arr = js.as_array().unwrap_or_else(|| {
+                // 诊断：watchdog 自报「没有 pursuing 的 goal」时把输入侧见到的目录列出来，
+                // 用来区分 macOS(APFS) 与 Linux 下 dir 匹配/路径大小写差异导致的空结果。
+                let entries = std::fs::read_dir(dir.join(".vibe-anchor/goal/sessions"))
+                    .map(|rd| {
+                        rd.flatten()
+                            .map(|e| e.path().display().to_string())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                panic!(
+                    "watchdog 没看到 pursuing 会话；cwd={}，请求 dir={}，sessions 目录={:?}，stdout={}，stderr={}",
+                    dir.display(),
+                    dstr,
+                    entries,
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                )
+            });
             let mut sids: Vec<String> = arr
                 .iter()
                 .map(|v| v["session_id"].as_str().unwrap_or("").to_string())
@@ -13543,7 +13614,18 @@ mod tests {
                 1
             );
         } else {
-            panic!("测试二进制旁没有 release vibe-goal（请先 cargo build --release --offline）");
+            // 诊断：把走过的目录与候选路径列出来，便于在 CI 日志里定位真实布局。
+            let mut seen: Vec<String> = Vec::new();
+            let mut d = exe.parent();
+            while let Some(cur) = d {
+                seen.push(cur.display().to_string());
+                d = cur.parent();
+            }
+            panic!(
+                "测试二进制旁没有 release vibe-goal（exe={}，走过的目录：{}）",
+                exe.display(),
+                seen.join(" | ")
+            );
         }
         let _ = std::fs::remove_dir_all(&root);
     }
