@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.0] - 2026-12-30
 
 ### Added
 - Open-source collaboration surface: `CONTRIBUTING.md`, `SECURITY.md`,
@@ -26,7 +26,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   with the early-stop saving. Method written into the `/vibe-goal` slash command, `help` and
   `docs/guides/2026-12-29-budget-and-stopping.md`.
 - Multi-CLI isolation analysis: the session-isolation chain is documented end to end and compared against Codex CLI (same Stop/SessionStart payload shape, verified on 0.153.4), Gemini CLI, Qwen Code, OpenCode and Cursor CLI/Aider. The plan is protocol-family based (Codex/Qwen reusable, Gemini translated, OpenCode plugin shim, no-hook CLIs stay tmux-level) rather than one adapter per tool. See [vibe-anchor docs/audits/2026-12-29-session-isolation.md](https://github.com/vibe-coding-labs/vibe-anchor/blob/main/docs/audits/2026-12-29-session-isolation.md).
+- Release pipeline: `.github/workflows/release.yml` builds on `v*` tags for
+  `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` (cross),
+  `aarch64-apple-darwin` and `x86_64-apple-darwin`, publishes
+  `vibe-goal-<version>-<target>.tar.gz` bundles with `SHA256SUMS`, build
+  provenance attestations and `install.sh` attached, so `VIBE_GOAL_MODE=release`
+  works straight from the repository.
 
+### Initial extraction
 
 - Initial extraction from `vibe-anchor` as a standalone `vibe-goal` binary and
   repository.
