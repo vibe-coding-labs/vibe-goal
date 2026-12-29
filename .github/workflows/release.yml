@@ -123,8 +123,12 @@ jobs:
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
           assets=(dist/vibe-goal-*.tar.gz dist/SHA256SUMS install.sh)
+          # 重新打 tag（删除再推送）时，GitHub 会把旧 Release 留成 draft：
+          # 资产虽然上传了，但 /releases/download/<tag>/ 对未登录的 install.sh 返回
+          # 404。所以命中已存在的 Release 时除上传资产外还要显式取消 draft。
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false
           else
             gh release create "$tag" "${assets[@]}" \
               --repo "$GITHUB_REPOSITORY" \
