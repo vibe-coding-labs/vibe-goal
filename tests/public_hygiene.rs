@@ -152,10 +152,20 @@ fn working_tree_has_no_personal_or_credential_markers() {
             .to_lowercase();
         if matches!(
             ext.as_str(),
-            "png" | "jpg" | "jpeg" | "gif" | "woff" | "woff2" | "ttf"
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "ico" | "woff" | "woff2" | "ttf" | "mp4"
         ) {
             continue;
         }
+        // 前端依赖锁文件含大量第三方包的校验和（integrity 串会被误判成凭据形态），
+        // 它是机器产物、不含人工写入的个人信息，与二进制资源一样跳过；dist/ 与
+        // node_modules/ 不随仓库发布，其余 website 文本仍照常扫描。
+        if f == "website/package-lock.json"
+            || f.starts_with("website/dist/")
+            || f.starts_with("website/node_modules/")
+        {
+            continue;
+        }
+
         let data = std::fs::read(f).unwrap_or_default();
         if !is_text(&data) {
             continue;

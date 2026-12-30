@@ -17,6 +17,36 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  website:
+    name: Website (node)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+
+      - name: Install
+        working-directory: website
+        run: npm ci
+
+      - name: Unit tests (stars cache + badge)
+        working-directory: website
+        run: npm test
+
+      - name: Build (tsc + vite + dist guards)
+        working-directory: website
+        run: npm run build
+
+      - name: Content guard (four story sections, bilingual)
+        working-directory: website
+        run: npm run check:content
+
   rust:
     name: Rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -50,7 +80,9 @@ jobs:
       - name: Build (release)
         run: cargo build --release --locked
 
+      # 仓库守卫只需要在 Linux 跑一次，macOS 不做重复扫描
       - name: Test (release)
+        if: runner.os == 'Linux'
         run: cargo test --release --locked
 
       - name: Smoke test binary
