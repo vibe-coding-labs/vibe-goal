@@ -4,9 +4,9 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "dev": "vite --host 127.0.0.1",
+    "dev": "vite --host localhost",
     "build": "tsc --noEmit && vite build && node scripts/verify-dist.mjs",
-    "preview": "vite preview --host 127.0.0.1",
+    "preview": "vite preview --host localhost",
     "test": "vitest run",
     "check:content": "node scripts/check-content.mjs",
     "verify": "node scripts/screenshot.mjs"

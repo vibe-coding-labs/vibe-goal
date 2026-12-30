@@ -7,7 +7,7 @@ goal-driven autonomous execution for Claude Code. TypeScript + React, built with
 
 ```bash
 npm ci
-npm run dev        # http://127.0.0.1:5173/vibe-goal/
+npm run dev        # http://localhost:5173/vibe-goal/
 ```
 
 ## Checks
@@ -19,7 +19,7 @@ npm run check:content     # the four story sections + bilingual copy are in the 
 node scripts/screenshot.mjs screenshots   # chromium render at 1440 / 1280 / 390, fails on horizontal overflow
 ```
 
-Screenshots need a running preview: `npm run preview` (127.0.0.1:4173) and Playwright's chromium
+Screenshots need a running preview: `npm run preview` (localhost:4173) and Playwright's chromium
 (`npx playwright install chromium` once).
 
 ## GitHub badge

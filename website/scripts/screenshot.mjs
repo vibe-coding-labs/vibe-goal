@@ -1,12 +1,12 @@
 // 视觉 + 交互验收：真实 chromium 渲染，断言宽度无溢出、双语切换可用、star 段有加载态与落位态。
-// 用法：先 `npm run preview`（127.0.0.1:4173），再 `node scripts/screenshot.mjs [截图目录]`。
+// 用法：先 `npm run preview`（localhost:4173），再 `node scripts/screenshot.mjs [截图目录]`。
 // 任一断言失败以非 0 退出；截图目录只用于留档。
 import { chromium } from 'playwright'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 
 const OUT = process.argv[2] ?? 'screenshots'
-const BASE = process.env.PREVIEW_URL ?? 'http://127.0.0.1:4173/vibe-goal/'
+const BASE = process.env.PREVIEW_URL ?? 'http://localhost:4173/vibe-goal/'
 
 const VIEWPORTS = [
   { name: 'desktop-1440', width: 1440, height: 900 },
