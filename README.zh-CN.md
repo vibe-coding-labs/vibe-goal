@@ -6,7 +6,7 @@
 
 **为 Claude Code 提供目标驱动的持续执行能力** —— 把目标拆解为可验收任务，按 turns / tokens / 分钟三轴限制预算，每条验收标准都要有真实证据，用 Stop hook 自动续跑、用 watchdog 兜底恢复。
 
-[English](README.md)
+[English](README.md) · [官网](https://vibe-coding-labs.github.io/vibe-goal/)
 
 `vibe-goal` 是从 [vibe-anchor](https://github.com/vibe-coding-labs/vibe-anchor/) 拆分出来的 goal 引擎，独立仓库、独立二进制维护；`vibe-anchor goal ...` 会委托给它，两者共用同一套项目级状态根目录（`.vibe-anchor/goal/`），并按 Claude Code 会话在 `sessions/<session_id>/` 下各自隔离。
 

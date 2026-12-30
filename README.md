@@ -6,7 +6,7 @@
 
 **Goal-driven autonomous execution for Claude Code** — decompose a goal into tasks, enforce budgets (turns / tokens / minutes), require evidence for every acceptance criterion, and keep the session running with Stop hooks and a watchdog.
 
-[简体中文](README.zh-CN.md)
+[简体中文](README.zh-CN.md) · [Website](https://vibe-coding-labs.github.io/vibe-goal/)
 
 `vibe-goal` is the goal engine extracted from [vibe-anchor](https://github.com/vibe-coding-labs/vibe-anchor/). It is maintained as its own repository and binary; `vibe-anchor goal ...` delegates to it, and both tools share the same per-project state root (`.vibe-anchor/goal/`), with one isolated state tree per Claude Code session under `sessions/<session_id>/`.
 
