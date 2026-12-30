@@ -215,6 +215,18 @@ State reads/writes hold `state.lock` (flock) with read-modify-write inside the l
 - Prompts, handoff, report and help point at the session-scoped paths (`.vibe-anchor/goal/sessions/<session_id>/...`), never the shared root.
 - `watchdog`, `kickoff`, `human-attach`, `human-detach` and `rotate` resolve the target session by explicit `--session-id` / `--session` / `--pid`, and refuse ambiguous or mismatched targets when several sessions exist in the same project.
 
+### Website
+
+`website/` is the product site (TypeScript + React + Vite) at <https://vibe-coding-labs.github.io/vibe-goal/>.
+It builds from source with no external runtime requests (fonts and icons are bundled):
+
+```bash
+cd website
+npm ci
+npm test            # star cache / badge unit tests
+npm run build       # tsc + vite + dist guards (no external hosts, content present)
+```
+
 ## Development
 
 ```bash

@@ -211,6 +211,18 @@ state 读写持 `state.lock`（flock），锁内读-改-写；慢 validate 在�
 - 续跑提示、handoff、report 与 help 文案全部指向会话级路径（`.vibe-anchor/goal/sessions/<session_id>/...`），不再引用共享根目录。
 - `watchdog`、`kickoff`、`human-attach`、`human-detach`、`rotate` 按显式 `--session-id` / `--session` / `--pid` 定位目标会话，同一项目存在多个会话时对歧义或错配目标直接拒绝。
 
+### 官网
+
+`website/` 是产品官网（TypeScript + React + Vite），线上地址 <https://vibe-coding-labs.github.io/vibe-goal/>。
+字体与图标全部随产物打包，运行时不发任何外部请求：
+
+```bash
+cd website
+npm ci
+npm test            # star 缓存 / 徽标单测
+npm run build       # tsc + vite + 产物守卫（零外部主机、内容齐备）
+```
+
 ## 开发
 
 ```bash
