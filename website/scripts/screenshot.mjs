@@ -38,6 +38,16 @@ for (const vp of VIEWPORTS) {
   if (await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1)) {
     problems.push(`${vp.name}: 横向溢出`)
   }
+  // 徽标必须贴住屏幕右上边缘，且指向仓库
+  const badge = await page.locator('a.gh-badge').boundingBox()
+  if (!badge) problems.push(`${vp.name}: 徽标不存在`)
+  else {
+    if (Math.abs(badge.x + badge.width - vp.width) > 1) problems.push(`${vp.name}: 徽标没有贴右边（right=${badge.x + badge.width}）`)
+    if (badge.y !== 0) problems.push(`${vp.name}: 徽标没有贴顶边（top=${badge.y}）`)
+    if (badge.width <= 0 || badge.height <= 0) problems.push(`${vp.name}: 徽标尺寸异常`)
+  }
+  const href = await page.locator('a.gh-badge').getAttribute('href')
+  if (href !== 'https://github.com/vibe-coding-labs/vibe-goal') problems.push(`${vp.name}: 徽标 href=${href}`)
   await revealEverything(page, vp.height)
   await page.screenshot({ path: join(OUT, `${vp.name}.png`), fullPage: true })
   await page.close()
@@ -98,4 +108,6 @@ if (problems.length) {
   for (const p of problems) console.error(`FAIL: ${p}`)
   process.exit(1)
 }
-console.log(`ok: ${VIEWPORTS.length} viewports (no overflow) · bilingual switch + persistence · single API request per hour`)
+console.log(
+  `ok: ${VIEWPORTS.length} viewports (no overflow, badge flush to top right, href ok) · bilingual switch + persistence · single API request per hour`,
+)
