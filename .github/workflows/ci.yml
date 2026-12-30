@@ -47,6 +47,20 @@ jobs:
         working-directory: website
         run: npm run check:content
 
+      - name: Install Playwright chromium
+        working-directory: website
+        run: npx playwright install --with-deps chromium
+
+      - name: Render check (no overflow 1440/390/375, bilingual switch, one star request)
+        working-directory: website
+        run: |
+          npx vite preview --host 127.0.0.1 --port 4173 > /tmp/preview.log 2>&1 &
+          for _ in $(seq 1 30); do
+            curl -fsS -o /dev/null http://127.0.0.1:4173/vibe-goal/ && break
+            sleep 1
+          done
+          PREVIEW_URL=http://127.0.0.1:4173/vibe-goal/ node scripts/screenshot.mjs
+
   rust:
     name: Rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

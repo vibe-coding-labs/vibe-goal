@@ -9,7 +9,7 @@
     "preview": "vite preview --host 127.0.0.1",
     "test": "vitest run",
     "check:content": "node scripts/check-content.mjs",
-    "verify": "node scripts/verify-dist.mjs"
+    "verify": "node scripts/screenshot.mjs"
   },
   "dependencies": {
     "@fontsource-variable/manrope": "5.3.2",
