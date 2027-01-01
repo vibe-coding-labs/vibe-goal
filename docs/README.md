@@ -16,7 +16,7 @@
 ## guides
 
 - [2026-12-29 预算识别与「何时停」方法论](guides/2026-12-29-budget-and-stopping.md) — 提示词预算如何自动识别成 goal 预算，以及任务完成度/预算利用率/停滞后该怎么继续或收尾。
-- [2027-01-01 report / review / retro 的可读性改造](guides/2027-01-01-report-review-retro-readability.md) — 交付报告/审查单/复盘改为结论前置、事实与推断分节，证据按句换行、限长截断并按指纹去重。
+- [2027-01-01 report / review / retro 改成「说人话」](guides/2027-01-01-report-review-retro-readability.md) — 交付报告/审查单/复盘改为结论先行、「结论→关键结果→验证→附录」分层展开，方法论与门控翻成中文说明，证据按句换行、限长截断并按指纹去重，并加入给用户的最终汇报四段模板。
 
 ## design
 
