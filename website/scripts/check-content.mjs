@@ -18,16 +18,16 @@ const bundle = `${html}\n${js}`
 
 /** 每类问题至少要命中一条站点自有文案（任一语言）。 */
 const topical = [
-  ['goal', ['goal-driven autonomous execution for Claude Code', 'Claude Code 的目标驱动自主执行', 'Intent becomes a plan', '意图变成计划']],
-  ['bounds', ['Stop losing the thread between turns.', '别再让任务在每一轮之间掉线。', 'Ambitious about being honest.', '对「诚实」这件事很较真。']],
-  ['problem', ['long Claude Code session drifts', '长会话会漂移', 'Evidence gates', '证据门禁']],
-  ['outcome', ['The proof is in the repo, not the pitch.', '证据在仓库里，不在文案里。', 'validate rounds', 'validate 连续轮数']],
+  ['goal', ['Goal-driven execution for Claude Code', 'Claude Code 的目标驱动执行', 'Give it a goal.', '给一个目标。']],
+  ['bounds', ['It refuses shortcuts that look like progress.', '看起来像进展的捷径，它一律不收。', 'What it does, what it refuses', '做到什么，拒绝什么']],
+  ['problem', ['A goal is not a chat log.', '目标不是一段聊天记录。', 'Evidence', '证据']],
+  ['outcome', ['The numbers live in the repo.', '数字在仓库里，不在文案里。', 'Gate strength follows the task kind', '门控强度跟着任务类型走']],
 ]
 
 const missing = topical.filter(([, needles]) => !needles.some((n) => bundle.includes(n))).map(([name]) => name)
 
 // 双语：切换按钮 + 两套标题都在产物里
-const bilingual = ['EN', '中文', 'Give it a goal, get work that can prove itself.', '给一个目标，拿回能自证的成果。']
+const bilingual = ['EN', '中文', 'Give it a goal.', '给一个目标。']
 const missingBilingual = bilingual.filter((n) => !bundle.includes(n))
 
 if (missing.length || missingBilingual.length) {

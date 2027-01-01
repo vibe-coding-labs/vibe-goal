@@ -19,4 +19,4 @@
 
 ## design
 
-- [2026-12-31 官网设计与实现](design/2026-12-31-website.md) — website/ 的技术栈、页面结构、右上角 GitHub 徽标的 star 数缓存与降级、构建守卫与发布链路。
+- [2026-12-31 官网设计与实现](design/2026-12-31-website.md) — website/ 的技术栈、页面结构、右上角 GitHub 徽标的 star 数缓存与降级、构建守卫与发布链路；暖色纸感设计系统、CSS 3D 轨道场景与 `npm run verify` 的渲染断言清单。

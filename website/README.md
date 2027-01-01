@@ -16,11 +16,12 @@ npm run dev        # http://localhost:5173/vibe-goal/
 npm test                  # stars cache / GitHub badge unit tests (Vitest + jsdom)
 npm run build             # tsc --noEmit + vite build + dist guards (no external hosts, content present)
 npm run check:content     # the four story sections + bilingual copy are in the build
-node scripts/screenshot.mjs screenshots   # chromium render at 1440 / 1280 / 390, fails on horizontal overflow
+npm run verify            # starts a preview on localhost:4175, renders 1440 / 390 / 375, then stops it
 ```
 
-Screenshots need a running preview: `npm run preview` (localhost:4173) and Playwright's chromium
-(`npx playwright install chromium` once).
+The render check is driven by `scripts/serve-local.mjs`, the one place the preview port lives
+(default 4175, overridable with `PREVIEW_PORT`). `npm run preview` uses the same port. It needs
+Playwright's chromium (`npx playwright install chromium` once).
 
 ## GitHub badge
 

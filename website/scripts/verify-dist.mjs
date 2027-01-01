@@ -5,12 +5,12 @@ import { join, relative } from 'node:path'
 
 const DIST = new URL('../dist/', import.meta.url).pathname
 const REQUIRED_TEXT = [
-  'goal-driven autonomous execution for Claude Code',
-  'Stop losing the thread between turns.',
-  'Ambitious about being honest.',
-  'The proof is in the repo, not the pitch.',
+  'Goal-driven execution for Claude Code',
+  'Give it a goal.',
+  'It refuses shortcuts that look like progress.',
+  'The numbers live in the repo.',
   '目标不是一段聊天记录。',
-  '证据在仓库里，不在文案里。',
+  '数字在仓库里，不在文案里。',
   'https://github.com/vibe-coding-labs/vibe-goal',
   'https://api.github.com/repos/vibe-coding-labs/vibe-goal',
 ]

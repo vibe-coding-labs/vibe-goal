@@ -6,7 +6,7 @@ import { browserLanguages, readLangPref, writeLangPref } from './lib/ui'
 import { GitHubBadge } from './components/GitHubBadge'
 import { Hero } from './components/Hero'
 import { Reveal } from './components/Reveal'
-import { Section, CardGrid } from './components/Section'
+import { Loop } from './components/Loop'
 import { Limits } from './components/Limits'
 import { Evidence } from './components/Evidence'
 import { Install } from './components/Install'
@@ -46,10 +46,13 @@ export function App() {
         {lang === 'zh' ? '跳到正文' : 'Skip to content'}
       </a>
 
-      <GitHubBadge label={c.repoLabel} staleHint={lang === 'zh' ? '缓存数据，稍后重试' : 'cached value, will refresh'} />
+      <GitHubBadge label={c.repoLabel} staleHint={lang === 'zh' ? '缓存数据，稍后刷新' : 'cached value, will refresh'} />
 
       <nav className="nav" aria-label="sections">
         <a className="nav__brand mono" href="#top">
+          <span className="nav__mark" aria-hidden="true">
+            ✓
+          </span>
           vibe-goal
         </a>
         <div className="nav__links">
@@ -93,16 +96,13 @@ export function App() {
             content={c}
             onPrimary={() => scrollTo('install')}
             onSecondary={() => scrollTo('goal')}
-            installCommand={c.install.command}
           />
         </div>
 
         <Reveal lines={c.hero.reveal} />
 
         <div className="shell">
-          <Section id="goal" kicker={c.goal.kicker} title={c.goal.title} intro={c.goal.intro}>
-            <CardGrid items={c.goal.items} />
-          </Section>
+          <Loop section={c.loop} />
 
           <Limits section={c.limits} />
 
@@ -114,6 +114,7 @@ export function App() {
         </div>
 
         <section className="final">
+          <Rings />
           <div className="shell final__inner">
             <p className="kicker">{c.final.kicker}</p>
             <h2 className="heading-3 final__title">{c.final.title}</h2>
@@ -151,5 +152,19 @@ export function App() {
         </div>
       </footer>
     </>
+  )
+}
+
+/** 结尾 CTA 的装饰：半圈虚线轨道，暗示「目标还在绕圈」。 */
+function Rings() {
+  return (
+    <div className="final__rings" aria-hidden="true">
+      <svg width="420" height="420" viewBox="0 0 420 420" fill="none">
+        <circle cx="210" cy="210" r="180" stroke="var(--line-strong)" strokeWidth="1" strokeDasharray="6 8" />
+        <circle cx="210" cy="210" r="120" stroke="var(--accent)" strokeWidth="1.5" opacity="0.6" />
+        <circle cx="210" cy="30" r="6" fill="var(--accent)" />
+        <circle cx="330" cy="210" r="4" fill="var(--gold)" />
+      </svg>
+    </div>
   )
 }

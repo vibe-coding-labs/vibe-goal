@@ -6,10 +6,10 @@
   "scripts": {
     "dev": "vite --host localhost",
     "build": "tsc --noEmit && vite build && node scripts/verify-dist.mjs",
-    "preview": "vite preview --host localhost",
+    "preview": "vite preview --host localhost --port 4175 --strictPort",
     "test": "vitest run",
     "check:content": "node scripts/check-content.mjs",
-    "verify": "node scripts/screenshot.mjs"
+    "verify": "node scripts/verify-local.mjs"
   },
   "dependencies": {
     "@fontsource-variable/manrope": "5.3.2",

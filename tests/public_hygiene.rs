@@ -96,7 +96,8 @@ fn has_internal_net(line: &str) -> bool {
         while segs < 4 {
             let mut k = j;
             let mut v: u32 = 0;
-            while k < bytes.len() && is_digit(bytes[k]) {
+            // 一段最多 4 位：长串（校验和、epoch 时间戳）若不在第 5 位停下，v 会溢出 u32 直接 panic。
+            while k < bytes.len() && is_digit(bytes[k]) && k - j < 4 {
                 v = v * 10 + u32::from(bytes[k] - b'0');
                 k += 1;
             }
@@ -188,4 +189,19 @@ fn commit_identities_are_neutral() {
         !marker_needles().iter().any(|m| lower.contains(m)),
         "提交身份包含个人标识：\n{log}"
     );
+}
+
+#[test]
+fn internal_net_scan_ignores_long_digit_runs() {
+    // 回归：Cargo.lock 的 checksum 与测试里的 epoch 时间戳都是长数字串，
+    // 旧解析器按段乘 10 不做位数上限，扫到它们会在 debug 下溢出 panic.
+    for line in [
+        r#"checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4""#,
+        "expires_at: 1700000000000",
+        "a.b.c.d",
+    ] {
+        assert!(!has_internal_net(line), "{line}");
+    }
+    assert!(has_internal_net("http://127.0.0.1:4175/"));
+    assert!(has_internal_net("bind 192.168.1.83"));
 }

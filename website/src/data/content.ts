@@ -12,18 +12,39 @@ export type IconName =
   | 'shield'
   | 'clock'
 
-export interface Item {
-  icon: IconName
+/** 环形 3D 场景里的任务卡。 */
+export interface OrbitCard {
+  id: string
+  title: string
+  state: 'done' | 'active' | 'queued'
+}
+
+/** 一行三列的流程节点。 */
+export interface FlowStep {
   title: string
   body: string
-  detail?: string
 }
+
+/** 证据区的图形化指标：kind 决定画哪种 SVG。 */
+export type GlyphKind = 'dots' | 'shields' | 'rings' | 'hexagon' | 'pulse' | 'bar'
 
 export interface Metric {
   value: string
   unit?: string
   label: string
   note: string
+  glyph: GlyphKind
+  /** 画图用的正整数（dots 数量、环数量、扇区数量…）。 */
+  count: number
+}
+
+/** 门控对比行：一个会被接受的证据，对一个会被拒绝的捷径。 */
+export interface Gate {
+  name: string
+  rounds: string
+  accepted: string
+  rejected: string
+  rule: string
 }
 
 export interface FaqItem {
@@ -39,37 +60,45 @@ export interface Content {
   repoLabel: string
   hero: {
     tagline: string
-    headline: string
+    headline: string[]
     sub: string
     badges: string[]
     primaryCta: string
     secondaryCta: string
     reveal: string[]
-    termTitle: string
-    termLines: { kind: 'cmd' | 'out' | 'tag' | 'ask'; text: string }[]
+    scene: {
+      core: string
+      coreNote: string
+      ringLabel: string
+      cards: OrbitCard[]
+    }
   }
-  goal: {
+  loop: {
     kicker: string
     title: string
     intro: string
-    items: Item[]
+    steps: FlowStep[]
+    termTitle: string
+    termLines: { kind: 'cmd' | 'out' | 'tag' | 'ask'; text: string }[]
   }
   limits: {
     kicker: string
     title: string
     intro: string
-    can: string
-    cannot: string
-    items: Item[]
+    accepted: string
+    rejected: string
+    gates: Gate[]
+    refusalTitle: string
+    refusals: string[]
   }
   evidence: {
     kicker: string
     title: string
     intro: string
     metrics: Metric[]
+    ladderTitle: string
+    ladder: { tier: string; condition: string; rounds: number }[]
     footnote: string
-    ledgerTitle: string
-    ledgerRows: { gate: string; when: string; effect: string }[]
   }
   install: {
     kicker: string
@@ -78,6 +107,8 @@ export interface Content {
     command: string
     steps: string[]
     docsLink: string
+    copy: string
+    copied: string
   }
   faq: {
     kicker: string
@@ -92,166 +123,134 @@ const EN: Content = {
   locale: 'en',
   htmlLang: 'en',
   meta: {
-    title: 'vibe-goal — goal-driven autonomous execution for Claude Code',
+    title: 'vibe-goal — a goal loop for Claude Code',
     description:
-      'vibe-goal turns one sentence into a planned, budgeted, evidence-gated work loop inside Claude Code: tasks, phases, validate rounds, Stop-hook continuation and watchdog recovery.',
+      'vibe-goal turns one sentence into a budgeted task queue with phases, acceptance criteria and evidence gates, and keeps the session working until the evidence agrees.',
   },
-  nav: { goal: 'Goal', limits: 'What it does', evidence: 'Evidence', install: 'Install' },
+  nav: { goal: 'The loop', limits: 'Gates', evidence: 'Proof', install: 'Install' },
   repoLabel: 'GitHub repository',
   hero: {
-    tagline: 'Goal-driven autonomous execution for Claude Code',
-    headline: 'Give it a goal, get work that can prove itself.',
-    sub: 'One sentence becomes a plan, a budget, a task queue with phases and acceptance criteria, and a loop that keeps going after every Stop — until the evidence says it is actually done.',
-    badges: ['Rust · MIT licensed', 'No daemon · session-scoped state', 'Linux & macOS binaries'],
-    primaryCta: 'Read the quick start',
-    secondaryCta: 'Install in one prompt',
-    reveal: ['A goal is not a chat log.', 'It is work that proves it is finished.'],
-    termTitle: 'vibe-goal · one turn of a real run',
+    tagline: 'Goal-driven execution for Claude Code',
+    headline: ['Give it a goal.', 'Get work that proves it.'],
+    sub: 'One sentence in. A plan, a budget, three to eight tasks with acceptance criteria out. The loop runs past every Stop until the evidence agrees.',
+    badges: ['Rust · MIT', 'State per session', 'Linux and macOS builds'],
+    primaryCta: 'Install in one line',
+    secondaryCta: 'See the loop',
+    reveal: ['A goal is not a chat log.', 'It is work that proves it finished.'],
+    scene: {
+      core: 'evidence gate',
+      coreNote: 'closes the task',
+      ringLabel: 'tasks in orbit',
+      cards: [
+        { id: 'T1', title: 'scaffold', state: 'done' },
+        { id: 'T2', title: 'content', state: 'done' },
+        { id: 'T3', title: 'badge', state: 'done' },
+        { id: 'T4', title: 'deploy', state: 'active' },
+        { id: 'T5', title: 'docs', state: 'queued' },
+        { id: 'T6', title: 'release', state: 'queued' },
+      ],
+    },
+  },
+  loop: {
+    kicker: 'How the loop works',
+    title: 'One line in. A loop out.',
+    intro: 'Every turn runs the same three moves. None of them can be skipped by asking nicely.',
+    steps: [
+      { title: 'Plan', body: 'Turns, tokens and minutes become a budget. The goal becomes three to eight tasks, each with acceptance criteria.' },
+      { title: 'Run', body: 'Each task walks its phase sequence: research, plan, implement, review, verify. A strict task can skip none of them.' },
+      { title: 'Prove', body: 'Evidence with a real anchor, plus two consecutive validate rounds. A claim of “done” earns nothing.' },
+    ],
+    termTitle: 'one turn, from the real binary',
     termLines: [
       { kind: 'cmd', text: '/vibe-goal start --turns 100' },
-      { kind: 'out', text: 'goal pursuing · cursor T1 · evidence 0/4 · turns 0/100' },
+      { kind: 'out', text: 'pursuing · T1 · evidence 0/4 · turns 0/100' },
       { kind: 'ask', text: 'T1 — scaffold: Vite + React + TS' },
       { kind: 'tag', text: 'research ✓ plan ✓ implement ✓ review ✓ verify ✓' },
       { kind: 'cmd', text: 'vibe-goal finish' },
-      { kind: 'out', text: 'validate 2/2 rounds · review fresh · achieved → T2' },
-    ],
-  },
-  goal: {
-    kicker: 'The goal',
-    title: 'Stop losing the thread between turns.',
-    intro:
-      'A long Claude Code session drifts: context fills up, the budget runs out, work stops halfway, and the only proof of completion is the model saying it is done. vibe-goal turns an intent into a state machine that a session can be held to.',
-    items: [
-      {
-        icon: 'target',
-        title: 'Intent becomes a plan',
-        body: 'The goal text is parsed into a mission, a plan budget (turns / tokens / minutes) and 3–8 independently acceptable tasks with verifiable criteria.',
-        detail: 'vibe-goal plan → task-add → start',
-      },
-      {
-        icon: 'layers',
-        title: 'Every task has phases',
-        body: 'Tasks carry a methodology — standard, tdd, debug, refactor, review, light — so “done” means research → plan → implement → review → verify, not just a claimed edit.',
-        detail: '6 methodologies, per-kind gate strength',
-      },
-      {
-        icon: 'gauge',
-        title: 'Budgets are enforced, not suggested',
-        body: 'Turns, tokens (including cache reads, deduplicated by message id) and wall-clock minutes are counted and shown every turn; an axis at 100% ends the goal as budget-limited.',
-        detail: '0 = unlimited, extend to add more',
-      },
+      { kind: 'out', text: 'validate 2/2 · review fresh · achieved → T2' },
     ],
   },
   limits: {
-    kicker: 'What it does, and what it refuses',
-    title: 'Ambitious about being honest.',
-    intro:
-      'The engine’s job is to keep a session working and to refuse the shortcuts that look like progress. These are real behaviours taken from the binary’s own command surface.',
-    can: 'It does',
-    cannot: 'It refuses',
-    items: [
-      {
-        icon: 'check',
-        title: 'Evidence gates',
-        body: 'Each acceptance criterion needs a note with a real anchor — a file:line, a command, a number from the output. Filler such as “done”, “ok” or “通过” is rejected as too short or perfunctory.',
-        detail: 'evidence --criterion N · or inline tags',
-      },
-      {
-        icon: 'terminal',
-        title: 'Validate rounds',
-        body: 'A task’s validate command must pass consecutive rounds before it closes: 1 for light tasks, 2 for standard, 3 for strict (high risk / fix / security). The first pass is auto-recorded; later criteria still need evidence.',
-        detail: 'achieve re-runs validate and rejects on failure',
-      },
-      {
-        icon: 'refresh',
-        title: 'Stop-hook continuation',
-        body: 'A Stop hook feeds the next instruction back to the model, so the loop survives the end of a turn. The continuation prompt is ~600 characters and only escalates when a stop signal is present.',
-        detail: 'compact by default · GOAL_PROMPT=full to expand',
-      },
-      {
-        icon: 'shield',
-        title: 'Skip discipline',
-        body: 'Strict tasks may skip no phase; standard tasks may not skip review or verify; light tasks may not skip verify. Gate tier comes from kind/risk, not from what is convenient.',
-        detail: 'high / fix / security → strict',
-      },
-      {
-        icon: 'clock',
-        title: 'Watchdog recovery',
-        body: 'If the Stop hook never comes back — dead session, context full, API retrying — a systemd user timer calls watchdog every 2 minutes, rebuilds or rotates the session, and never nudges a session that is retrying the API.',
-        detail: '--once --auto --all',
-      },
-      {
-        icon: 'layers',
-        title: 'Session isolation',
-        body: 'State is keyed per Claude Code session under .vibe-anchor/goal/sessions/<session_id>/ and guarded by a flock. Two sessions in one project never read, write or drive each other’s goal.',
-        detail: 'flock + atomic rename, no database',
-      },
+    kicker: 'What it does, what it refuses',
+    title: 'It refuses shortcuts that look like progress.',
+    intro: 'Three gates stand between a task and the word “done”. Each has a cheap way to cheat, and each cheat is turned away.',
+    accepted: 'Accepted',
+    rejected: 'Rejected',
+    gates: [
+      { name: 'Evidence', rounds: 'per criterion', accepted: 'src/lib/github.ts:41 · CACHE_TTL_MS', rejected: '“done” · “ok” · “通过”', rule: 'needs an anchor, or at least 8 characters that are not filler' },
+      { name: 'Validate', rounds: '1 · 2 · 3', accepted: '113 tests passed, twice in a row', rejected: 'one green run, then claim victory', rule: 'light 1 · standard 2 · strict 3 consecutive rounds' },
+      { name: 'Phases', rounds: '5 ordered', accepted: 'research → plan → implement → review → verify', rejected: 'jump straight to implement', rule: 'strict skips no phase · standard may not skip review or verify' },
+    ],
+    refusalTitle: 'Also refused',
+    refusals: [
+      'prompts that nudge a session already retrying the API',
+      'cross-session writes into another goal',
+      'a helper that has no file, line or command in it',
     ],
   },
   evidence: {
     kicker: 'How well it holds up',
-    title: 'The proof is in the repo, not the pitch.',
-    intro:
-      'Every number below comes from the repository at the commit that published this page. The guards run on every push and pull request, so stale numbers cannot slip through unnoticed.',
+    title: 'The numbers live in the repo.',
+    intro: 'Taken from the commit that published this page. CI re-runs the guards on every push, so they cannot drift quietly.',
     metrics: [
-      { value: '113', label: 'unit & integration tests', note: 'cargo test --release --locked, Linux' },
-      { value: '5', unit: 'guard tests', label: 'repository hygiene', note: 'docs layout (3) + public hygiene (2)' },
-      { value: '2', unit: 'OS', label: 'CI matrix', note: 'fmt, clippy, release build, tests on Linux & macOS' },
-      { value: '6', unit: 'methodologies', label: 'phase sequences', note: 'standard · tdd · debug · refactor · review · light' },
-      { value: '2', unit: 'min', label: 'watchdog cadence', note: 'systemd user timer, --once --auto --all' },
-      { value: '150', unit: 'k', label: 'tokens · rotate threshold', note: 'warning before the context fills · GOAL_ROTATE_CONTEXT_TOKENS overrides' },
+      { value: '113', label: 'unit and integration tests', note: 'cargo test --release --locked', glyph: 'dots', count: 113 },
+      { value: '5', unit: 'guards', label: 'repository hygiene', note: 'docs layout 3 · public hygiene 2', glyph: 'shields', count: 5 },
+      { value: '2', unit: 'OS', label: 'CI matrix', note: 'fmt, clippy, release build, tests', glyph: 'rings', count: 2 },
+      { value: '6', unit: 'methodologies', label: 'phase sequences', note: 'standard · tdd · debug · refactor · review · light', glyph: 'hexagon', count: 6 },
+      { value: '2', unit: 'min', label: 'watchdog cadence', note: 'systemd user timer · --once --auto --all', glyph: 'pulse', count: 3 },
+      { value: '150', unit: 'k', label: 'rotate threshold', note: 'warning before the context fills', glyph: 'bar', count: 1 },
     ],
-    footnote:
-      'Reproduce locally: cargo fmt --all -- --check && cargo clippy --all-targets && cargo test --release --locked.',
-    ledgerTitle: 'Gate strength, decided by task kind',
-    ledgerRows: [
-      { gate: 'strict', when: 'kind=fix/security or risk=high', effect: 'all phases mandatory · 3 consecutive validate rounds' },
-      { gate: 'standard', when: 'default feat/medium', effect: 'research→plan→implement→review→verify · 2 rounds' },
-      { gate: 'light', when: 'docs / chore / low risk', effect: 'implement→verify · 1 round · review may be skipped' },
+    ladderTitle: 'Gate strength follows the task kind',
+    ladder: [
+      { tier: 'strict', condition: 'fix, security, or high risk', rounds: 3 },
+      { tier: 'standard', condition: 'the default for feature work', rounds: 2 },
+      { tier: 'light', condition: 'docs, chore, low risk', rounds: 1 },
     ],
+    footnote: 'cargo fmt --all -- --check && cargo clippy --all-targets && cargo test --release --locked',
   },
   install: {
     kicker: 'Install',
-    title: 'Two ways in. No Rust toolchain for the second.',
-    intro:
-      'Prebuilt tar.gz bundles for x86_64 and aarch64 Linux and macOS ship with every tagged release, with a SHA256SUMS file that install.sh verifies.',
-    command: 'curl -fsSLO {URL}/releases/latest/download/install.sh && VIBE_GOAL_MODE=release bash install.sh',
+    title: 'Two ways in. The second needs no Rust.',
+    intro: 'Each release ships x86_64 and aarch64 tarballs for Linux and macOS, with a SHA256SUMS file that install.sh checks.',
+    command: 'curl -fsSLO {URL}/releases/latest/download/install.sh &&\nVIBE_GOAL_MODE=release bash install.sh',
     steps: [
-      'install.sh links the binary into ~/.local/bin/vibe-goal (override with VIBE_GOAL_INSTALL_DIR).',
-      'vibe-goal install writes the /vibe-goal slash command plus Stop and SessionStart hooks into ~/.claude/settings.json, idempotently.',
-      'It also enables the vibe-goal-watchdog systemd user timer (every 2 minutes).',
+      'install.sh links the binary into ~/.local/bin/vibe-goal.',
+      'vibe-goal install writes /vibe-goal plus the Stop and SessionStart hooks, idempotently.',
+      'It also starts the watchdog systemd user timer, every two minutes.',
     ],
-    docsLink: 'Full install options in README',
+    docsLink: 'Full options in the README',
+    copy: 'copy',
+    copied: 'copied',
   },
   faq: {
     kicker: 'Questions',
     title: 'The ones that come up first.',
     items: [
       {
-        q: 'Is this a replacement for vibe-anchor?',
-        a: 'No. vibe-anchor handles tmux anchoring, attach/detach, the registry and timer; vibe-goal is the goal engine extracted from it. vibe-anchor goal … is a thin subprocess bridge, and both tools share the same .vibe-anchor/goal/ state root.',
+        q: 'Does this replace vibe-anchor?',
+        a: 'No. vibe-anchor owns tmux anchoring, the registry and the timer. vibe-goal is the goal engine split out of it, and both share the .vibe-anchor/goal/ state root.',
       },
       {
-        q: 'Does it work with CLIs other than Claude Code?',
-        a: 'Hooks are wired for Claude Code today. The isolation model is CLI-agnostic: Codex CLI uses the same Stop/SessionStart payload shape (verified against 0.153.4), Gemini CLI and Qwen Code need response fields translated, OpenCode needs a plugin shim.',
+        q: 'Does it work outside Claude Code?',
+        a: 'Hooks are wired for Claude Code today. Codex CLI sends the same Stop payload shape. Gemini CLI, Qwen Code and OpenCode need a small translation layer.',
       },
       {
         q: 'What happens when the context fills up?',
-        a: 'status and prompts warn at the rotate threshold (150k tokens by default, GOAL_ROTATE_CONTEXT_TOKENS overrides). vibe-goal rotate archives the transcript, writes handoff.md and rebuilds the session with a clean context that starts by reading the handoff.',
+        a: 'It warns at 150k tokens by default. vibe-goal rotate archives the transcript, writes handoff.md, and rebuilds the session to start by reading it.',
       },
       {
-        q: 'Can I use it without tmux?',
-        a: 'The hooks, plan/task/evidence commands and the watchdog all run without it. tmux is required at runtime for rotate and for the vibe-anchor attach/detach integration.',
+        q: 'Is tmux required?',
+        a: 'Only for rotate and for the vibe-anchor attach and detach integration. Hooks, the plan and task commands, and the watchdog run without it.',
       },
     ],
   },
   final: {
     kicker: 'Start here',
-    title: 'Pick a goal you would not trust a chat window with.',
+    title: 'Pick a goal you would not hand to a chat window.',
     cta: 'Open the repository',
   },
   footer: {
-    line: 'MIT licensed · built with Rust · maintained in the open',
+    line: 'MIT licensed · Rust · maintained in the open',
     links: [
       { label: 'Repository', href: GITHUB },
       { label: 'Releases', href: RELEASES_URL },
@@ -265,154 +264,124 @@ const ZH: Content = {
   locale: 'zh',
   htmlLang: 'zh-CN',
   meta: {
-    title: 'vibe-goal — 让 Claude Code 为目标自主执行',
+    title: 'vibe-goal — 给 Claude Code 装一个目标循环',
     description:
-      'vibe-goal 把一句话变成 Claude Code 里的计划、预算、带阶段的任务队列和证据门禁：每个 Stop 之后继续跑，直到验收标准真的被证据填满。',
+      'vibe-goal 把一句话变成带预算与阶段的任务队列：验收标准要证据填满，validate 要连续通过，会话在每个 Stop 之后继续跑，直到证据同意它真的做完了。',
   },
-  nav: { goal: '目标', limits: '能力边界', evidence: '效果证据', install: '安装' },
+  nav: { goal: '循环', limits: '门禁', evidence: '证据', install: '安装' },
   repoLabel: 'GitHub 仓库',
   hero: {
-    tagline: 'Claude Code 的目标驱动自主执行',
-    headline: '给一个目标，拿回能自证的成果。',
-    sub: '一句话会被拆成计划、预算、任务队列和验收标准；每次 Stop 之后它都继续跑，直到证据说这件事真的做完了。',
-    badges: ['Rust 编写 · MIT 许可', '无守护进程 · 状态按会话隔离', 'Linux / macOS 预编译包'],
-    primaryCta: '查看快速开始',
-    secondaryCta: '一段话完成安装',
+    tagline: 'Claude Code 的目标驱动执行',
+    headline: ['给一个目标。', '拿回能被检验的成果。'],
+    sub: '一句话进，出来的是计划、预算、三到八个带验收标准的任务。每个 Stop 之后它都继续跑，直到证据点头。',
+    badges: ['Rust 编写 · MIT', '状态按会话隔离', 'Linux 与 macOS 预编译'],
+    primaryCta: '一行命令安装',
+    secondaryCta: '看这个循环',
     reveal: ['目标不是一段聊天记录。', '而是能自证「它做完了」的活儿。'],
-    termTitle: 'vibe-goal · 一次真实运行中的一轮',
+    scene: {
+      core: '证据门禁',
+      coreNote: '它点头才收工',
+      ringLabel: '环绕的任务',
+      cards: [
+        { id: 'T1', title: '脚手架', state: 'done' },
+        { id: 'T2', title: '内容', state: 'done' },
+        { id: 'T3', title: '徽标', state: 'done' },
+        { id: 'T4', title: '发布', state: 'active' },
+        { id: 'T5', title: '文档', state: 'queued' },
+        { id: 'T6', title: '收尾', state: 'queued' },
+      ],
+    },
+  },
+  loop: {
+    kicker: '循环怎么转',
+    title: '一句话进，一个循环出。',
+    intro: '每一轮都是同样三步。三步都不能靠「请帮我跳过」省掉。',
+    steps: [
+      { title: '计划', body: '轮次、token、分钟先变成预算；目标被拆成三到八个任务，每个都带验收标准。' },
+      { title: '推进', body: '每个任务按阶段走：调研、方案、实现、审查、验证。strict 任务一个都跳不过。' },
+      { title: '验收', body: '证据要有真实锚点，validate 要连续通过。只说一句「做完了」不算数。' },
+    ],
+    termTitle: '一轮真实运行，取自二进制本身',
     termLines: [
       { kind: 'cmd', text: '/vibe-goal start --turns 100' },
-      { kind: 'out', text: 'goal pursuing · cursor T1 · evidence 0/4 · turns 0/100' },
+      { kind: 'out', text: 'pursuing · T1 · 证据 0/4 · 轮次 0/100' },
       { kind: 'ask', text: 'T1 — 脚手架：Vite + React + TS' },
-      { kind: 'tag', text: 'research ✓ plan ✓ implement ✓ review ✓ verify ✓' },
+      { kind: 'tag', text: '调研 ✓ 方案 ✓ 实现 ✓ 审查 ✓ 验证 ✓' },
       { kind: 'cmd', text: 'vibe-goal finish' },
-      { kind: 'out', text: 'validate 连续 2/2 轮 · review 新鲜 · achieved → T2' },
-    ],
-  },
-  goal: {
-    kicker: '目标',
-    title: '别再让任务在每一轮之间掉线。',
-    intro:
-      '长会话会漂移：上下文越攒越满、预算悄悄烧光、活儿干到一半就停，而「做完了」的唯一证据是模型自己说它做完了。vibe-goal 把一句意图变成一套会话必须遵守的状态机。',
-    items: [
-      {
-        icon: 'target',
-        title: '意图变成计划',
-        body: '目标文本被解析成 mission、计划预算（轮次 / token / 分钟）和 3~8 个可独立验收的任务，每个任务都带可验证的验收标准。',
-        detail: 'vibe-goal plan → task-add → start',
-      },
-      {
-        icon: 'layers',
-        title: '每个任务都有阶段',
-        body: '每个任务自带一套方法论（standard、tdd、debug、refactor、review、light），所以「做完」指的是调研→方案→实现→审查→验证走完，而不只是一句声称。',
-        detail: '6 套方法论，按 kind 决定门控强度',
-      },
-      {
-        icon: 'gauge',
-        title: '预算是执行规则，不是建议',
-        body: '轮次、token（含 cache_read，按 message.id 去重）与墙钟分钟都被计数并逐轮展示；任一维度到 100% 即以 budget-limited 收尾。',
-        detail: '0 表示不限，extend 可加预算',
-      },
+      { kind: 'out', text: 'validate 2/2 · review 新鲜 · achieved → T2' },
     ],
   },
   limits: {
-    kicker: '能做到什么，又拒绝什么',
-    title: '对「诚实」这件事很较真。',
-    intro:
-      '引擎的职责是让会话持续干活，并拒绝那些看起来像进展的捷径。下面列出的都是二进制真实具备的行为，取自它自己的命令面。',
-    can: '它做',
-    cannot: '它拒绝',
-    items: [
-      {
-        icon: 'check',
-        title: '证据门禁',
-        body: '每条验收标准都要一条带真实锚点的证据——文件:行号、命令、输出里的数字。像 done、ok、通过 这种敷衍会因过短或套话被拒。',
-        detail: 'evidence --criterion N · 或内联标签',
-      },
-      {
-        icon: 'terminal',
-        title: 'validate 连续轮数',
-        body: '任务的 validate 命令必须连续通过才允许收尾：light 1 轮、standard 2 轮、strict（高风险 / fix / security）3 轮。只有首次通过会自动记录，后续标准仍需证据。',
-        detail: 'achieve 会重跑 validate，失败即拒',
-      },
-      {
-        icon: 'refresh',
-        title: 'Stop hook 续跑',
-        body: 'Stop hook 把下一条指令喂回模型，让循环跨过一轮的结束。续跑提示约 600 字，只在出现停止信号时才升级。',
-        detail: '默认紧凑版 · GOAL_PROMPT=full 展开',
-      },
-      {
-        icon: 'shield',
-        title: '跳阶纪律',
-        body: 'strict 任务不许跳过任何阶段；standard 不许跳过 review 与 verify；light 不许跳过 verify。门控强度由 kind/risk 推导，不由方不方便决定。',
-        detail: 'high / fix / security → strict',
-      },
-      {
-        icon: 'clock',
-        title: 'watchdog 兜底',
-        body: '当 Stop hook 再也没回来——会话死了、上下文满了、API 在重试——systemd 用户定时器每 2 分钟跑一次 watchdog，重建或 rotate 会话，且绝不去推正在重试 API 的会话。',
-        detail: '--once --auto --all',
-      },
-      {
-        icon: 'layers',
-        title: '会话隔离',
-        body: '状态按 Claude Code 会话键控在 .vibe-anchor/goal/sessions/<session_id>/ 下，并由 flock 串行化。同项目多个会话不会互相读写或驱动对方的 goal。',
-        detail: 'flock + 原子重命名，无数据库',
-      },
+    kicker: '做到什么，拒绝什么',
+    title: '看起来像进展的捷径，它一律不收。',
+    intro: '任务和「做完了」之间站着三道门。每道门都有一个偷懒的走法，每个走法都会被拦下。',
+    accepted: '认',
+    rejected: '不认',
+    gates: [
+      { name: '证据', rounds: '每条标准', accepted: 'src/lib/github.ts:41 · CACHE_TTL_MS', rejected: '「done」「ok」「通过」', rule: '要么带锚点，要么至少 8 个不是套话的字' },
+      { name: 'validate', rounds: '1 · 2 · 3 轮', accepted: '113 个测试连续两轮通过', rejected: '绿了一次就宣布胜利', rule: 'light 1 轮 · standard 2 轮 · strict 3 轮连续通过' },
+      { name: '阶段', rounds: '5 个有序', accepted: '调研 → 方案 → 实现 → 审查 → 验证', rejected: '直接跳到「实现」', rule: 'strict 不跳阶段 · standard 不跳审查与验证' },
+    ],
+    refusalTitle: '还拒绝这些',
+    refusals: [
+      '去推一个正在重试 API 的会话',
+      '跨会话写别人的 goal 状态',
+      '没有文件、行号或命令的「证据」',
     ],
   },
   evidence: {
     kicker: '解决得怎么样',
-    title: '证据在仓库里，不在文案里。',
-    intro:
-      '下列数字取自发布本页面时的仓库提交。这些守卫每次 push 与 PR 都会跑，所以不会悄悄腐烂。',
+    title: '数字在仓库里，不在文案里。',
+    intro: '全部取自发布本页的那个提交。守卫每次 push 都重跑，所以数字没法悄悄变旧。',
     metrics: [
-      { value: '113', label: '单元与集成测试', note: 'cargo test --release --locked（Linux）' },
-      { value: '5', unit: '项守卫测试', label: '仓库卫生', note: '文档布局 3 项 + 公开卫生 2 项' },
-      { value: '2', unit: '个系统', label: 'CI 矩阵', note: 'Linux 与 macOS 上的 fmt、clippy、release 构建、测试' },
-      { value: '6', unit: '套', label: '方法论阶段序列', note: 'standard · tdd · debug · refactor · review · light' },
-      { value: '2', unit: '分钟', label: 'watchdog 节奏', note: 'systemd 用户定时器，--once --auto --all' },
-      { value: '150', unit: 'k', label: 'token · rotate 阈值', note: '上下文将满前告警 · GOAL_ROTATE_CONTEXT_TOKENS 可覆盖' },
+      { value: '113', label: '单元与集成测试', note: 'cargo test --release --locked', glyph: 'dots', count: 113 },
+      { value: '5', unit: '项', label: '仓库卫生守卫', note: '文档布局 3 · 公开卫生 2', glyph: 'shields', count: 5 },
+      { value: '2', unit: '系统', label: 'CI 矩阵', note: 'fmt、clippy、release 构建、测试', glyph: 'rings', count: 2 },
+      { value: '6', unit: '套', label: '方法论阶段序列', note: 'standard · tdd · debug · refactor · review · light', glyph: 'hexagon', count: 6 },
+      { value: '2', unit: '分钟', label: 'watchdog 节奏', note: 'systemd 用户定时器 · --once --auto --all', glyph: 'pulse', count: 3 },
+      { value: '150', unit: 'k', label: 'rotate 阈值', note: '上下文将满前的告警线', glyph: 'bar', count: 1 },
     ],
-    footnote: '本地复现：cargo fmt --all -- --check && cargo clippy --all-targets && cargo test --release --locked。',
-    ledgerTitle: '门控强度由任务类型决定',
-    ledgerRows: [
-      { gate: 'strict', when: 'kind=fix/security 或 risk=high', effect: '全部阶段必须过 · validate 连续 3 轮' },
-      { gate: 'standard', when: '默认 feat/medium', effect: '调研→方案→实现→审查→验证 · 2 轮' },
-      { gate: 'light', when: 'docs / chore / 低风险', effect: '实现→验证 · 1 轮 · 可跳过 review' },
+    ladderTitle: '门控强度跟着任务类型走',
+    ladder: [
+      { tier: 'strict', condition: 'fix、security 或高风险', rounds: 3 },
+      { tier: 'standard', condition: '功能任务的默认档', rounds: 2 },
+      { tier: 'light', condition: '文档、杂项、低风险', rounds: 1 },
     ],
+    footnote: 'cargo fmt --all -- --check && cargo clippy --all-targets && cargo test --release --locked',
   },
   install: {
     kicker: '安装',
-    title: '两种方式，第二种不需要 Rust 工具链。',
-    intro: '每个打 tag 的 release 都会附带 x86_64 与 aarch64 的 Linux / macOS tar.gz，以及 install.sh 会校验的 SHA256SUMS 文件。',
-    command: 'curl -fsSLO {URL}/releases/latest/download/install.sh && VIBE_GOAL_MODE=release bash install.sh',
+    title: '两种方式，第二种不需要 Rust。',
+    intro: '每个 release 都带 x86_64 与 aarch64 的 Linux / macOS 包，以及 install.sh 会校验的 SHA256SUMS。',
+    command: 'curl -fsSLO {URL}/releases/latest/download/install.sh &&\nVIBE_GOAL_MODE=release bash install.sh',
     steps: [
-      'install.sh 把二进制链接到 ~/.local/bin/vibe-goal（可用 VIBE_GOAL_INSTALL_DIR 覆盖）。',
-      'vibe-goal install 幂等地把 /vibe-goal 斜杠命令以及 Stop / SessionStart hook 写进 ~/.claude/settings.json。',
-      '同时启用 vibe-goal-watchdog 的 systemd 用户定时器（每 2 分钟）。',
+      'install.sh 把二进制链到 ~/.local/bin/vibe-goal。',
+      'vibe-goal install 幂等地写入 /vibe-goal 与 Stop、SessionStart hook。',
+      '同时启用每两分钟一次的 watchdog 用户定时器。',
     ],
-    docsLink: '完整安装选项见 README',
+    docsLink: '完整选项见 README',
+    copy: '复制',
+    copied: '已复制',
   },
   faq: {
     kicker: '常见问题',
     title: '最先被问到的几个。',
     items: [
       {
-        q: '它是要取代 vibe-anchor 吗？',
-        a: '不是。vibe-anchor 负责 tmux 固定、attach/detach、注册表与定时器；vibe-goal 是从它拆出来的 goal 引擎。vibe-anchor goal … 是一个很薄的子进程桥接，两者共用同一个 .vibe-anchor/goal/ 状态根。',
+        q: '它取代 vibe-anchor 吗？',
+        a: '不。vibe-anchor 管 tmux 固定、注册表与定时器；vibe-goal 是从它拆出来的 goal 引擎，两者共用 .vibe-anchor/goal/ 状态根。',
       },
       {
-        q: '除 Claude Code 之外的 CLI 能用吗？',
-        a: '目前 install 只为 Claude Code 接线。隔离模型本身与 CLI 无关：Codex CLI 使用同构的 Stop/SessionStart payload（已用 0.153.4 实测），Gemini CLI 与 Qwen Code 需要翻译响应字段，OpenCode 需要插件 shim。',
+        q: 'Claude Code 之外能用吗？',
+        a: 'hook 目前只为 Claude Code 接线。Codex CLI 的 Stop 载荷形状相同；Gemini CLI、Qwen Code、OpenCode 需要一层小转换。',
       },
       {
-        q: '上下文满了会怎样？',
-        a: 'status 与提示会在 rotate 阈值（默认 150k token，可用 GOAL_ROTATE_CONTEXT_TOKENS 覆盖）处告警。vibe-goal rotate 归档 transcript、写 handoff.md，并重建一个干净上下文的新会话，先读交接记录再开工。',
+        q: '上下文满了怎么办？',
+        a: '默认 150k token 处告警。vibe-goal rotate 归档 transcript、写 handoff.md，再重建一个先读交接记录的会话。',
       },
       {
-        q: '不用 tmux 可以吗？',
-        a: 'hook、plan/task/evidence 命令与 watchdog 都不需要它。rotate 以及 vibe-anchor 的 attach/detach 集成在运行期需要 tmux。',
+        q: '必须用 tmux 吗？',
+        a: '只有 rotate 和 vibe-anchor 的 attach / detach 需要。hook、plan 与 task 命令、watchdog 都不需要。',
       },
     ],
   },
