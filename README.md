@@ -151,13 +151,13 @@ the early-stop saving (`early-stopped 60 turns (60% saved)`).
 ## Token cost control
 
 1. **Lightweight continuation prompt** — the Stop hook uses a compact prompt (~600 chars); the full guide only appears once at SessionStart and `goal start`. `GOAL_PROMPT=full` or `state.compact_prompt=false` reverts.
-2. **Automatic context compaction** — sessions started by vibe-anchor export `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (`[limits] auto_compact_window`, default 150000).
+2. **Automatic context compaction** — sessions started by vibe-anchor export `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (`[limits] auto_compact_window`, default 100000).
 3. **`start` context check + no rotate retry** — `goal start` warns when the transcript context exceeds the rotate threshold; a rejected `goal rotate` tells you not to retry until detaching.
 4. **Batched management commands** — `<evidence criterion="N" note="..."/>` tags, one batch `goal evidence`, `goal phase next --all`, and `goal finish` (validate to the required rounds → remaining phases incl. review → evidence gate → achieve → next task) collapse close-out into 1–2 calls.
 
 ## Context rotate and handoff
 
-When context ≥ 150k tokens (`GOAL_ROTATE_CONTEXT_TOKENS` overrides) or the transcript ≥ 40 MiB, prompts and status show 【上下文将满】. `goal rotate` archives the old transcript to `.vibe-anchor/goal/sessions/<session_id>/archive/`, writes `.vibe-anchor/goal/sessions/<session_id>/handoff.md` (goal / current task / criteria / evidence / next steps), clears the transcript baseline, then rebuilds the managed tmux session with a clean context (`--va-fresh`, no `--continue`). Rotate locates the session by `--session-id`, by tmux session binding, or by the calling `/proc` session; an explicit `--session-id` that does not exist is refused instead of falling back to another session. The new session's SessionStart/Stop prompt starts with 【先读交接记录】 and points to `handoff.md`. Rotate is refused while a client is attached or the session is in `hold` mode.
+When context ≥ 100k tokens (`GOAL_ROTATE_CONTEXT_TOKENS` overrides) or the transcript ≥ 40 MiB, prompts and status show 【上下文将满】. `goal rotate` archives the old transcript to `.vibe-anchor/goal/sessions/<session_id>/archive/`, writes `.vibe-anchor/goal/sessions/<session_id>/handoff.md` (goal / current task / criteria / evidence / next steps), clears the transcript baseline, then rebuilds the managed tmux session with a clean context (`--va-fresh`, no `--continue`). Rotate locates the session by `--session-id`, by tmux session binding, or by the calling `/proc` session; an explicit `--session-id` that does not exist is refused instead of falling back to another session. The new session's SessionStart/Stop prompt starts with 【先读交接记录】 and points to `handoff.md`. Rotate is refused while a client is attached or the session is in `hold` mode.
 
 ## Watchdog
 

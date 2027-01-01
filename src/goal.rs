@@ -119,7 +119,7 @@ pub fn methodology_desc(name: &str) -> &'static str {
 pub const DOCS_CONVENTION: &str = "文档落盘约定：过程性产物（report/retro/review/handoff/audit）留在 `.vibe-anchor/goal/sessions/<sid>/` 不进仓库；要进仓库的长期文档放 `docs/<类别>/YYYY-MM-DD-<slug>.md`（plans/audits/design/ops/guides/notes/archive），`docs/` 根只放 README 索引，禁止平铺；每个新文档在 `docs/README.md` 补一行索引；被取代的旧文档移到 `docs/archive/` 而不是原地改写结论。";
 
 /// 续跑/开工提示里用的极短版（每轮注入，必须控制长度）。
-pub const DOCS_CONVENTION_SHORT: &str = "文档：长期产物入 `docs/<类别>/`（plans/audits/design/ops/guides/notes/archive）并更新 `docs/README.md` 索引，不放 `docs/` 根；过程性产物留在 `.vibe-anchor/goal/sessions/<sid>/`。";
+pub const DOCS_CONVENTION_SHORT: &str = "文档：长期产物入 `docs/<类别>/`（plans/audits/ops/guides 等）并更新 `docs/README.md` 索引，不放 `docs/` 根；过程性产物留在 `.vibe-anchor/goal/sessions/<sid>/`。";
 
 /// 各阶段的通用要求（写进续跑提示，引导 agent 按方法论做事）。
 pub fn phase_requirement(name: &str) -> &'static str {
@@ -204,6 +204,16 @@ pub struct Task {
     /// validate 退避截止时间（epoch 秒；0=无退避。hook 在该时间前跳过重跑 validate，避免空耗）
     #[serde(default)]
     pub validate_retry_after: i64,
+    /// 该任务执行期间消耗的模型往返次数（去重后的 assistant message 数）
+    #[serde(default)]
+    pub model_calls: u64,
+    /// 该任务执行期间的工具调用次数（assistant 输出里的 tool_use 块数）
+    #[serde(default)]
+    pub tool_calls: u64,
+    /// 该任务执行期间的上下文 token 累计（input + cache_creation + cache_read，按往返求和），
+    /// 用于算「每往返平均上下文」——token 成本 ≈ 往返次数 × 单轮上下文
+    #[serde(default)]
+    pub context_sum_tokens: u64,
 }
 
 fn default_kind() -> String {
@@ -945,10 +955,12 @@ pub const STALL_STRONG_TURNS: u32 = 15;
 pub const NO_PROGRESS_SECS: i64 = 45 * 60;
 /// transcript 超过这个体量就建议 rotate（换新会话、重新基线，保住 goal）
 pub const ROTATE_BYTES: u64 = 40 * 1024 * 1024;
-/// 最近一次请求的上下文 token 数超过这个阈值就建议 rotate（默认 150k）。
+/// 最近一次请求的上下文 token 数超过这个阈值就建议 rotate（默认 100k）。
 /// 这是比 transcript 字节数更直接的「上下文成本」指标：cache_read 随上下文线性增长，
-/// 上下文越长，每轮越贵。可用环境变量 GOAL_ROTATE_CONTEXT_TOKENS 覆盖。
-pub const ROTATE_CONTEXT_TOKENS: u64 = 150_000;
+/// 上下文越长，每轮越贵。取值依据是本机实测：单轮上下文均值约 89k、约 36% 的往返超过
+/// 100k，而 cache_read 占全部 token 的约 96%——把阈值从 150k 下调到 100k 能在多数往返
+/// 仍保有完整工作上下文的前提下砍掉最贵的一截。可用环境变量 GOAL_ROTATE_CONTEXT_TOKENS 覆盖。
+pub const ROTATE_CONTEXT_TOKENS: u64 = 100_000;
 
 /// 纯函数：解析 rotate 上下文阈值（测试友好，不碰环境）。
 /// 空/缺省/非法 → 默认 ROTATE_CONTEXT_TOKENS；<=0 → 关闭该维度（u64::MAX）。
@@ -1713,6 +1725,7 @@ pub fn update_state_for<R>(
     session_id: &str,
     f: impl FnOnce(&mut GoalState) -> R,
 ) -> Result<R, String> {
+    let _ctx = crate::goallog::set_ctx_dir(dir);
     let _lock = flock_goal_for(dir, session_id)?;
     let mut st = load_state_for(dir, session_id).ok_or("当前目录没有 goal")?;
     let out = f(&mut st);
@@ -1725,6 +1738,7 @@ pub fn save_state(dir: &Path, st: &GoalState) -> Result<(), String> {
 }
 
 pub fn save_state_for(dir: &Path, session_id: &str, st: &GoalState) -> Result<(), String> {
+    let _ctx = crate::goallog::set_ctx_dir(dir);
     let _lock = flock_goal_for(dir, session_id)?;
     save_state_unlocked_for(dir, session_id, st)
 }
@@ -1743,6 +1757,7 @@ pub fn with_project_lock_for<T>(
     session_id: &str,
     f: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
+    let _ctx = crate::goallog::set_ctx_dir(dir);
     let _lock = flock_goal_for(dir, session_id)?;
     f()
 }
@@ -1757,8 +1772,9 @@ fn mark_progress(st: &mut GoalState) {
 }
 
 fn push_history(st: &mut GoalState, event: &str, note: &str) {
+    let ts = now_secs();
     st.history.push(HistoryEntry {
-        ts: now_secs(),
+        ts,
         event: event.into(),
         note: note.into(),
     });
@@ -1766,6 +1782,20 @@ fn push_history(st: &mut GoalState, event: &str, note: &str) {
         let cut = st.history.len() - 300;
         st.history.drain(0..cut);
     }
+    // 完整过程记录另写 goal.log（不受 state.history 300 条上限约束，按配置轮转）
+    crate::goallog::log(
+        "history",
+        note,
+        serde_json::json!({
+            "history_event": event,
+            "note": note,
+            "ts": ts,
+            "dir": crate::goallog::ctx_dir(),
+            "goal_id": st.goal_id,
+            "session_id": if st.session_id.is_empty() { current_session_id() } else { st.session_id.clone() },
+            "cursor": st.cursor,
+        }),
+    );
 }
 
 fn next_task_id(st: &GoalState) -> String {
@@ -3275,6 +3305,81 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
     out
 }
 
+/// 把 git remote 地址规整成可拼网页链接的根（`https://<host>/<owner>/<repo>`）。
+/// 支持 `https://github.com/o/r(.git)`、`git@github.com:o/r(.git)`、`ssh://git@github.com/o/r(.git)`；
+/// 本地路径/无法识别的远端返回 None（模板会退回通用占位写法）。
+pub fn web_root_from_remote(remote: &str) -> Option<String> {
+    let raw = remote.trim().trim_end_matches('/');
+    if raw.is_empty() {
+        return None;
+    }
+    let (host, path) = if let Some((_, rest)) = raw.split_once("://") {
+        // 去掉可能的 user@（如 ssh://git@github.com/o/r）
+        let rest = rest.rsplit_once('@').map(|(_, r)| r).unwrap_or(rest);
+        let (host, path) = rest.split_once('/')?;
+        (host.to_string(), path.to_string())
+    } else if let Some((userhost, path)) = raw.split_once(':') {
+        // scp 风格：git@github.com:owner/repo.git
+        let host = userhost
+            .rsplit_once('@')
+            .map(|(_, h)| h)
+            .unwrap_or(userhost);
+        (host.to_string(), path.to_string())
+    } else {
+        return None;
+    };
+    let path = path.trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if host.is_empty() || segs.len() < 2 {
+        return None;
+    }
+    Some(format!("https://{host}/{}", segs.join("/")))
+}
+
+/// 仓库内文件的绝对可点开链接（origin remote + 当前分支推导），例如
+/// `https://github.com/vibe-coding-labs/vibe-goal/blob/main/src/goal.rs`；不是 git 仓库/
+/// 没有 origin/无法识别 host 时返回 None。
+pub fn repo_absolute_url(dir: &Path, rel_path: &str) -> Option<String> {
+    let run = |args: &[&str]| -> Option<String> {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let root = web_root_from_remote(&run(&["remote", "get-url", "origin"])?)?;
+    let branch = run(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default();
+    let branch = if branch.is_empty() || branch == "HEAD" {
+        "main".to_string()
+    } else {
+        branch
+    };
+    let rel = rel_path.trim_start_matches("./").trim_start_matches('/');
+    Some(format!("{root}/blob/{branch}/{rel}"))
+}
+
+/// 「交付链接」要求段：给用户的链接/文件位置必须是能直接点开的绝对 URL 或绝对路径，
+/// 禁止只写仓库内相对路径；仓库文件示例按 origin remote 推导（推不出来就用通用占位）。
+pub fn delivery_links_section() -> String {
+    let repo_example = std::env::current_dir()
+        .ok()
+        .and_then(|d| repo_absolute_url(&d, "<path>"))
+        .unwrap_or_else(|| "https://github.com/<org>/<repo>/blob/main/<path>".to_string());
+    format!(
+        "### 交付链接\n\n\
+给用户的每个链接/文件位置都必须是能直接点开的绝对 URL 或绝对路径，禁止只写相对路径（含仓库内相对路径，如 `docs/guides/x.md`）。\
+仓库文件用 `{repo_example}`（把 `<path>` 换成实际路径，私有仓库也照样给这个链接）；\
+本机服务用 `http://<本机IP>:<端口>`（只绑回环时改给局域网可访问的 IP，并确认已监听）；\
+本机文件用 `/home/<用户>/...` 全路径（远程用户打不开，能进仓库就改给上面的仓库链接）。\
+交付前用 `gh api repos/<org>/<repo>/contents/<path>` 核对链接确实指向存在的文件。\n\n"
+    )
+}
+
 /// 给用户的最终汇报模板（`finish`/`achieve` 达成时自动打印，也是提示词约束最终回复写法的样板）。
 /// 固定四段：一句话结论 → 关键结果 → 验证方式 → 遗留风险/下一步；每段都用连贯的完整中文句子，
 /// 先直接回答「结果怎样、重点是什么」，再展开，禁止零碎要点堆砌、长路径清单和内部术语堆砌。
@@ -3450,6 +3555,9 @@ pub fn render_delivery_summary(st: &GoalState, _now: i64) -> String {
     out.push_str(
         "（写给用户时保持这四段的顺序和完整句子：先给一句话结论，再写关键结果、验证方式和遗留风险/下一步；不要改写成零碎要点、长路径清单或术语堆砌。）\n",
     );
+    // 五、交付链接：链接一律绝对 URL/绝对路径，禁止只给仓库内相对路径。
+    out.push('\n');
+    out.push_str(&delivery_links_section());
     out
 }
 
@@ -3535,6 +3643,15 @@ fn docs_placement_lines(is_task_level: bool, path: &str) -> String {
     out.push_str(
         "- 禁止把文档平铺在 `docs/` 根；被取代的旧文档移到 `docs/archive/` 而不是原地改写。\n",
     );
+    let tip = std::env::current_dir()
+        .ok()
+        .filter(|d| d.join(".git").exists())
+        .and_then(|d| repo_absolute_url(&d, path))
+        .map(|u| format!("推送后给用户的链接写成绝对 URL：`{u}`"))
+        .unwrap_or_else(|| "推送后给用户的链接写成绝对 URL（`https://github.com/<org>/<repo>/blob/main/<path>`），只给仓库内相对路径用户点不开".to_string());
+    out.push_str(&format!(
+        "- 交付链接：本件的仓库内相对路径本轮不算交付，{tip}；本机文件给 `/home/...` 绝对路径，本机服务给 `http://<IP>:<端口>`。\n",
+    ));
     out
 }
 
@@ -3749,6 +3866,7 @@ pub fn write_handoff(dir: &Path, st: &GoalState, now: i64) -> Result<PathBuf, St
 }
 
 /// 归档指定会话的当前 transcript（rotate 前调用；失败不阻断 rotate）。
+/// 归档后按 `[logging]` 的 archive_keep / archive_max_mb 清理最旧归档（始终保留最新一份）。
 fn archive_transcript_for(
     dir: &Path,
     session_id: &str,
@@ -3771,10 +3889,96 @@ fn archive_transcript_for(
         dst = ad.join(format!("{now}-{n}-{base}"));
         n += 1;
     }
-    match std::fs::copy(&src, &dst) {
-        Ok(_) => Some(dst),
+    let archived = match std::fs::copy(&src, &dst) {
+        Ok(_) => Some(dst.clone()),
         Err(_) => None,
+    };
+    if archived.is_none() {
+        return None;
     }
+    let lg = crate::config::Config::load()
+        .map(|c| c.logging)
+        .unwrap_or_default();
+    let pruned = prune_archive_dir(&ad, &lg);
+    crate::goallog::log(
+        "archive",
+        &format!(
+            "归档 transcript {}（{} 字节）；清理旧归档 {} 份 / {} 字节",
+            dst.display(),
+            std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0),
+            pruned.files_removed,
+            pruned.bytes_removed
+        ),
+        serde_json::json!({
+            "dir": dir.to_string_lossy(),
+            "goal_id": st.goal_id,
+            "session_id": session_id,
+            "archived": dst.to_string_lossy(),
+            "archive_bytes": std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0),
+            "keep": lg.archive_keep,
+            "max_bytes": lg.archive_max_bytes(),
+            "removed": pruned.files_removed,
+            "removed_bytes": pruned.bytes_removed,
+        }),
+    );
+    Some(dst)
+}
+
+/// 清理归档的统计结果（可单测）。
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct ArchivePruneStats {
+    pub files_removed: usize,
+    pub bytes_removed: u64,
+    pub files_kept: usize,
+    pub bytes_kept: u64,
+}
+
+/// 按 archive_keep（份数）与 archive_max_mb（大小）清理归档目录中最旧的文件，
+/// 始终保留最新一份（按文件修改时间 mtime，最旧优先删）。
+pub fn prune_archive_dir(ad: &Path, lg: &crate::config::Logging) -> ArchivePruneStats {
+    let mut stats = ArchivePruneStats::default();
+    let mut entries: Vec<(std::path::PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(ad) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_file()
+                && let Ok(m) = std::fs::metadata(&p)
+            {
+                entries.push((p, m.len(), m.modified().unwrap_or(std::time::UNIX_EPOCH)));
+            }
+        }
+    }
+    // 最旧在前（mtime 升序，同 mtime 按文件名）
+    entries.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+    let keep = lg.archive_keep;
+    let max_bytes = lg.archive_max_bytes();
+    let total: u64 = entries.iter().map(|(_, n, _)| *n).sum();
+    let mut cur_total = total;
+    let mut cur_count = entries.len();
+    let mut removed_any: Vec<(std::path::PathBuf, u64)> = Vec::new();
+    // 从最旧开始删，直到满足份数 ≤ keep（若 keep>0）且总大小 ≤ max_bytes（若 max_bytes>0），
+    // 且至少保留最新 1 份。
+    for (p, size, _) in &entries {
+        if cur_count <= 1 {
+            break;
+        }
+        let over_count = keep > 0 && cur_count > keep;
+        let over_bytes = max_bytes > 0 && cur_total > max_bytes;
+        if !over_count && !over_bytes {
+            break;
+        }
+        if std::fs::remove_file(p).is_ok() {
+            cur_count -= 1;
+            cur_total = cur_total.saturating_sub(*size);
+            stats.files_removed += 1;
+            stats.bytes_removed += *size;
+            removed_any.push((p.clone(), *size));
+        }
+    }
+    stats.files_kept = cur_count;
+    stats.bytes_kept = cur_total;
+    let _ = removed_any;
+    stats
 }
 
 pub fn render_status(st: &GoalState, now: i64) -> String {
@@ -3890,6 +4094,31 @@ pub fn render_status(st: &GoalState, now: i64) -> String {
     }
     if !st.cursor.is_empty() {
         out.push_str(&format!("当前任务：{}\n", st.cursor));
+    }
+    // token 归因：成本 ≈ 往返次数 × 每往返上下文。没有往返记录（旧 state / 新 goal 首轮）不输出。
+    let calls_total: u64 = st.tasks.iter().map(|t| t.model_calls).sum();
+    if calls_total > 0 {
+        let tools_total: u64 = st.tasks.iter().map(|t| t.tool_calls).sum();
+        let ctx_sum: u64 = st.tasks.iter().map(|t| t.context_sum_tokens).sum();
+        out.push_str(&format!(
+            "往返：本 goal 共 {} 次模型往返；工具调用 {} 次；每往返工具 {:.2} 个；每往返平均上下文 {} tokens\n",
+            calls_total,
+            tools_total,
+            tools_total as f64 / calls_total as f64,
+            ctx_sum / calls_total
+        ));
+        if let Some(i) = active_task_index(st) {
+            let t = &st.tasks[i];
+            if t.model_calls > 0 {
+                out.push_str(&format!(
+                    "      当前任务 {}：往返 {} 次；工具调用 {} 次；每往返平均上下文 {} tokens\n",
+                    t.id,
+                    t.model_calls,
+                    t.tool_calls,
+                    avg_context_per_call(t)
+                ));
+            }
+        }
     }
     if let Some(r) = &st.ended_reason {
         out.push_str(&format!("结束原因：{}\n", ended_reason_cn(r)));
@@ -4068,8 +4297,8 @@ pub(crate) fn continuation_prompt_for(st: &GoalState, now: i64) -> String {
 }
 
 /// 紧凑续跑提示（每轮 Stop hook 注入）：只保留本轮真正需要的信息——阶段/任务/未完成标准/
-/// validate 状态/证据条数/预算与上下文告警/关键操作指令；完整指南只在 SessionStart 与
-/// goal start 输出一次（省 token：固定样板从 ~2000 字符降到 <900）。
+/// validate 状态/证据条数/预算与上下文告警/三条省 token 硬规则/关键操作指令；完整指南只在
+/// SessionStart 与 goal start 输出一次（省 token：固定样板控制在 ~1000 字符内）。
 pub(crate) fn compact_prompt(st: &GoalState, now: i64) -> String {
     let t = match active_task_index(st) {
         Some(i) => &st.tasks[i],
@@ -4195,11 +4424,23 @@ pub(crate) fn compact_prompt(st: &GoalState, now: i64) -> String {
     }
     p.push_str(DOCS_CONVENTION_SHORT);
     p.push('\n');
+    p.push_str(TOKEN_RULES_SHORT);
+    p.push('\n');
+    p.push_str(LINK_RULE_SHORT);
+    p.push('\n');
     p.push_str(
-        "规则：一次把当前任务做到可交付并跑通 validate；证据写具体锚点（文件:行号/命令输出），尽量在回复里用 `<evidence criterion=\"N\" note=\"...\"/>` 标签直接记（0 次 CLI 调用）或一条 `vibe-goal evidence --criterion 1 \"…\" --criterion 2 \"…\"` 批量记；全部标准有证据后**一条 `vibe-goal finish`** 收尾（或 `vibe-goal achieve`；finish 自动补阶段/自动生成 review/跑满 validate 轮数）；无法推进则 `vibe-goal block \"原因\"`；详见 `vibe-goal help`。",
+        "规则：把当前任务做到可交付并跑通 validate；证据写具体锚点（文件:行号/输出），用 `<evidence criterion=\"N\" note=\"...\"/>` 标签（0 次 CLI 调用）或 `goal evidence --criterion 1 \"…\" --criterion 2 \"…\"` 批量记；齐后一条 `goal finish`（或 `goal achieve`）收尾；无法推进 `goal block \"原因\"`；详见 `vibe-goal help`。",
     );
     p
 }
+
+/// 省 token 三条硬规则（紧凑版与完整版共用同一措辞，避免口径分叉）。
+/// 依据实测：token 消耗 ≈ 模型往返次数 × 每往返上下文，cache_read 占总量 ~96%，
+/// 平均每往返上下文约 89k tokens——减少往返、禁止整文件 dump 比压缩提示更省。
+pub const TOKEN_RULES_SHORT: &str = "省 token（token ≈ 往返次数 × 每轮上下文）：①一轮内把互不依赖的查证/编辑批量发出，别一件事一次往返；②禁止整文件 dump/整篇 cat，先 grep -n 再 Read 局部或 head/tail；③同一文件别反复整篇读写，改完一次跑全量测试。";
+
+/// 交付链接硬规则：给用户的链接必须是可点开的绝对 URL 或绝对路径，禁止只给相对路径。
+pub const LINK_RULE_SHORT: &str = "交付链接：给用户的每个链接/文件位置都要可点开的绝对 URL 或绝对路径（github 文件 `https://github.com/<org>/<repo>/blob/main/<path>`，本机服务 `http://<IP>:<端口>`，本机文件 `/home/...`），禁止只写相对路径。";
 
 fn continuation_prompt(st: &GoalState, now: i64) -> String {
     let t = match active_task_index(st) {
@@ -4408,25 +4649,28 @@ fn continuation_prompt(st: &GoalState, now: i64) -> String {
     p.push_str(
         "\n【全自动模式 · 完整推进】不要复述计划/询问/等确认，把当前任务做到可交付：\n\
 调研（读代码/测试，不凭猜）→ 方案（改动点/边界）→ 实现（含错误处理与测试）→ 跑构建/测试 → 自审 → 交付。\n\
-质量要求：不能只改一半就 achieve、不能把「应该可以」当验证；validate 必须真正通过；证据要具体可复核（文件:行号/命令/输出，禁止 done/ok）；验收标准不合理用 `goal block` 说明。\n\
+质量要求：不能只改一半就 achieve，「应该可以」不算验证；validate 必须真通过；证据要具体可复核（文件:行号/命令/输出，禁止 done/ok）；标准不合理用 `goal block` 说明。\n\
 文档：长期产物入 `docs/<类别>/`（plans/audits/design/ops/guides/notes/archive）并更新 `docs/README.md` 索引，不放 `docs/` 根。\n\
 【自审清单】（achieve 前逐项打勾，不要跳过）：\n\
 - [ ] 逐条对照验收标准：每条能指出对应代码/文件:行号或命令输出，不能用「测试绿了」代替具体标准；\n\
-- [ ] 回归检查：改动涉及的调用方/相邻功能/旧行为有没有被破坏（跑全量测试，而不只是新测试）；\n\
+- [ ] 回归检查：改动涉及的调用方/相邻功能/旧行为有没有被破坏（跑全量测试）；\n\
 - [ ] 边界与错误处理：空输入/多候选/失败/超时/并发（按任务相关度）已覆盖并测过；\n\
 - [ ] 没有遗留 TODO / 调试输出 / 未验证的「应该可以」；\n\
 - [ ] 证据与标准一一对应，且每条都能让别人照着复核（文件:行号 / 命令 / 输出摘要）；\n\
 - [ ] 文档产物按落盘约定归位（类别目录 + 索引），没有新文件平铺在 `docs/` 根。\n\
-【省 token 规则】：\n\
-- 不反复 Read 大图片/截图（PNG 每次进上下文都会反复付 cache_read）；优先用脚本断言 DOM/样式/文本；\n\
-- 大输出只看尾部/关键行（tail、grep 过滤）；不要 cat 大文件，先 grep 再改；\n\
-- 同一文件不反复整篇读写；改完一次跑全量测试；\n\
+【省 token 规则】（token ≈ 往返次数 × 每轮上下文；cache_read 约占 96%、每往返均值约 89k tokens，先减往返再谈其它）：\n\
+- 一轮内把互不依赖的查证/编辑批量发出（同一条消息里多个工具调用），不要一件事一次往返；\n\
+- 禁止整文件 dump（不要 cat 整个大文件）：先 grep -n 定位，再 Read 局部或 head/tail；大输出只看尾部/关键行；\n\
+- 同一文件不反复整篇读写；改完一次跑全量测试（不要边改边全量重跑）；\n\
+- 不反复 Read 大图片/截图（每次进上下文都会反复付 cache_read）；优先用脚本断言 DOM/样式/文本；\n\
 - 上下文超阈值（见下方上下文行）先落证据再 `vibe-goal rotate`；证据只写「文件:行号 + 命令 + 输出摘要」。\n\
 收尾（Stop hook 自动带回下一轮，直到达成或预算耗尽）：\n\
 1. 记证据尽量用 `<evidence criterion=\"N\" note=\"文件:行号/命令输出\"/>` 标签（Stop hook 自动写入，0 次 CLI 调用）或一条 `goal evidence --criterion 1 \"…\" --criterion 2 \"…\"` 批量记；\n\
 2. 收尾用**一条 `vibe-goal finish`**（自动跑满 validate 轮数/自动补剩余阶段含 review 产物/achieve 推进下一任务）；也可分开 `goal phase next --all` → `goal achieve`；\n\
 3. 无法推进：`vibe-goal block \"阻塞原因\"`；不要输出完成承诺，除非 status 已显示完成。\n",
     );
+    p.push_str(LINK_RULE_SHORT);
+    p.push('\n');
     p
 }
 
@@ -4764,6 +5008,9 @@ fn cmd_task_add(dir: &Path, rest: &[String]) -> Result<i32, String> {
         last_validate_error: String::new(),
         validate_fail_count: 0,
         validate_retry_after: 0,
+        model_calls: 0,
+        tool_calls: 0,
+        context_sum_tokens: 0,
     });
     let no_criteria = st
         .tasks
@@ -6424,6 +6671,7 @@ fn cmd_watchdog(dir: &Path, rest: &[String]) -> Result<i32, String> {
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(600);
     let auto = rest.iter().any(|a| a == "--auto");
+    let verbose = rest.iter().any(|a| a == "--verbose");
     let loop_mode = rest.iter().any(|a| a == "--loop");
     let max_iters = if loop_mode {
         arg_value(rest, "--iterations")
@@ -6746,7 +6994,28 @@ fn cmd_watchdog(dir: &Path, rest: &[String]) -> Result<i32, String> {
         println!("{text}");
         // 日志：--auto（定时器）时追加到 ~/.local/state/vibe-goal/goal-watchdog.log
         if auto {
-            append_watchdog_log(now, &out);
+            append_watchdog_log(now, &out, verbose);
+        }
+        // 结构化事件：默认只记非 ok（避免每 2 分钟刷 ok）；--verbose 时全部记录
+        for v in &out {
+            let action = v.get("action").and_then(|a| a.as_str()).unwrap_or("");
+            if !verbose && action == "ok" {
+                continue;
+            }
+            crate::goallog::log(
+                "watchdog",
+                v.get("note").and_then(|x| x.as_str()).unwrap_or(""),
+                serde_json::json!({
+                    "dir": v.get("dir").and_then(|x| x.as_str()).unwrap_or(""),
+                    "goal_id": v.get("goal").and_then(|x| x.as_str()).unwrap_or(""),
+                    "session_id": v.get("session_id").and_then(|x| x.as_str()).unwrap_or(""),
+                    "session": v.get("session").and_then(|x| x.as_str()).unwrap_or(""),
+                    "cursor": v.get("cursor").and_then(|x| x.as_str()).unwrap_or(""),
+                    "action": action,
+                    "note": v.get("note").and_then(|x| x.as_str()).unwrap_or(""),
+                    "auto": auto,
+                }),
+            );
         }
         if max_iters != 0 && iter >= max_iters {
             return Ok(0);
@@ -6757,19 +7026,24 @@ fn cmd_watchdog(dir: &Path, rest: &[String]) -> Result<i32, String> {
 
 /// watchdog 日志：只记有动作的条目（rebuilt/rotated/nudged/needs-human/dead/missing/失败），
 /// 避免每 2 分钟写一堆 ok 把日志刷爆。
-fn append_watchdog_log(now: i64, out: &[serde_json::Value]) {
+fn append_watchdog_log(now: i64, out: &[serde_json::Value], verbose: bool) {
     use std::io::Write as _;
     let interesting: Vec<&serde_json::Value> = out
         .iter()
-        .filter(|v| v.get("action").and_then(|a| a.as_str()) != Some("ok"))
+        .filter(|v| verbose || v.get("action").and_then(|a| a.as_str()) != Some("ok"))
         .collect();
     if interesting.is_empty() {
         return;
     }
-    let path = crate::launch::goal_state_dir().join("goal-watchdog.log");
+    let lg = crate::config::Config::load()
+        .map(|c| c.logging)
+        .unwrap_or_default();
+    let path = crate::goallog::watchdog_log_path();
     if let Some(p) = path.parent() {
         let _ = std::fs::create_dir_all(p);
     }
+    // 先按 watchdog_log_mb / watchdog_log_keep 轮转
+    crate::events::rotate_file(&path, lg.watchdog_max_bytes(), lg.watchdog_log_keep);
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -6788,6 +7062,8 @@ fn append_watchdog_log(now: i64, out: &[serde_json::Value]) {
             );
         }
     }
+    // 总上限清理（goal.log + watchdog 日志）
+    crate::goallog::enforce_total_cap(&crate::goallog::goal_log_path(), &lg);
 }
 
 /// `goal phase [list|next [说明]|note <说明>|skip [原因]|reset]`：阶段门控。
@@ -8132,6 +8408,22 @@ pub struct GoalAudit {
     pub context_tokens: u64,
     /// 被去重的重复 assistant 记录条数（token 计量修正）
     pub deduped_records: u64,
+    /// 全部任务的模型往返总数 / 工具调用总数（已记到任务头上的部分）
+    pub model_calls_total: u64,
+    pub tool_calls_total: u64,
+    /// 平均每往返上下文 token 数（总上下文累计 / 总往返数；token 成本的主要乘数）
+    pub avg_context_per_call: u64,
+    /// 平均每往返工具调用数（>1 说明一轮里批量做了多件事，越低越费 token）
+    pub tools_per_call: f64,
+}
+
+/// 单个任务的「每往返平均上下文」（没有往返记录为 0）。
+pub(crate) fn avg_context_per_call(t: &Task) -> u64 {
+    if t.model_calls == 0 {
+        0
+    } else {
+        t.context_sum_tokens / t.model_calls
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -8158,6 +8450,10 @@ pub struct TaskAudit {
     pub validate_fail_count: u32,
     pub auto_achieved: bool,
     pub block_reason: String,
+    /// 模型往返次数 / 工具调用次数 / 每往返平均上下文（token 成本 ≈ 往返 × 上下文）
+    pub model_calls: u64,
+    pub tool_calls: u64,
+    pub avg_context_per_call: u64,
 }
 
 pub fn build_audit(st: &GoalState, now: i64) -> GoalAudit {
@@ -8190,6 +8486,9 @@ pub fn build_audit(st: &GoalState, now: i64) -> GoalAudit {
             validate_fail_count: t.validate_fail_count,
             auto_achieved: t.auto_achieved,
             block_reason: t.block_reason.clone(),
+            model_calls: t.model_calls,
+            tool_calls: t.tool_calls,
+            avg_context_per_call: avg_context_per_call(t),
         })
         .collect();
     let auto_ah: Vec<String> = st
@@ -8257,9 +8556,26 @@ pub fn build_audit(st: &GoalState, now: i64) -> GoalAudit {
     } else {
         b.tokens_used / achieved_tasks as u64
     };
+    let model_calls_total: u64 = st.tasks.iter().map(|t| t.model_calls).sum();
+    let tool_calls_total: u64 = st.tasks.iter().map(|t| t.tool_calls).sum();
+    let context_sum_total: u64 = st.tasks.iter().map(|t| t.context_sum_tokens).sum();
+    let avg_context_per_call = if model_calls_total == 0 {
+        0
+    } else {
+        context_sum_total / model_calls_total
+    };
+    let tools_per_call = if model_calls_total == 0 {
+        0.0
+    } else {
+        tool_calls_total as f64 / model_calls_total as f64
+    };
     GoalAudit {
         tokens_per_evidence,
         tokens_per_task,
+        model_calls_total,
+        tool_calls_total,
+        avg_context_per_call,
+        tools_per_call,
         context_peak_tokens: st.context_peak_tokens,
         context_tokens: st.context_tokens,
         deduped_records: st.deduped_records,
@@ -8348,6 +8664,17 @@ pub fn render_audit(a: &GoalAudit) -> String {
         "  效率：每证据 {} tokens；每完成任务 {} tokens；上下文 {} / 峰值 {} tokens；已去重 {} 条重复记录\n",
         a.tokens_per_evidence, a.tokens_per_task, a.context_tokens, a.context_peak_tokens, a.deduped_records
     ));
+    // token 归因：成本 ≈ 往返次数 × 每往返上下文；每往返工具数越低，说明越常「一件事一次往返」
+    out.push_str(&format!(
+        "  token 归因：模型往返 {} 次；工具调用 {} 次；每往返工具 {:.2} 个；每往返平均上下文 {} tokens\n",
+        a.model_calls_total, a.tool_calls_total, a.tools_per_call, a.avg_context_per_call
+    ));
+    if a.model_calls_total > 0 && a.tools_per_call < 1.5 {
+        out.push_str(&format!(
+            "  提示：每往返只做 {:.2} 个工具调用（远低于 1 轮多次批量），每次往返都要重新付一遍 {} tokens 的上下文；把互不依赖的查证/编辑合并到同一轮可显著降 token。\n",
+            a.tools_per_call, a.avg_context_per_call
+        ));
+    }
     out.push_str("任务：\n");
     for t in &a.tasks {
         let who = if t.auto_achieved {
@@ -8387,6 +8714,15 @@ pub fn render_audit(a: &GoalAudit) -> String {
             },
             who
         ));
+        if t.model_calls > 0 {
+            out.push_str(&format!(
+                "      往返 {} 次；工具调用 {} 次；每往返工具 {:.2} 个；每往返平均上下文 {} tokens\n",
+                t.model_calls,
+                t.tool_calls,
+                t.tool_calls as f64 / t.model_calls as f64,
+                t.avg_context_per_call
+            ));
+        }
     }
     out
 }
@@ -8424,6 +8760,10 @@ pub struct InsightGoal {
     pub context_tokens: u64,
     pub context_peak_tokens: u64,
     pub deduped_records: u64,
+    /// 该 goal 的模型往返总数 / 工具调用总数 / 每往返平均上下文（token 归因）
+    pub model_calls: u64,
+    pub tool_calls: u64,
+    pub avg_context_per_call: u64,
     pub nudge_no_progress_count: u32,
     pub bound_tmux_session: String,
     pub stale_days: f64,
@@ -8447,6 +8787,13 @@ pub struct Insights {
     pub goals_without_token_stats: usize,
     pub stale_pursuing: Vec<InsightGoal>,
     pub suggestions: Vec<String>,
+    /// token 归因聚合：模型往返总数 / 工具调用总数 / 每往返平均上下文 / 每往返工具数
+    pub model_calls_total: u64,
+    pub tool_calls_total: u64,
+    pub avg_context_per_call: u64,
+    pub tools_per_call: f64,
+    /// 每往返平均上下文最高的 goal（前 N 条，来自 token_top 之外的全量排序）
+    pub context_heavy_top: Vec<InsightGoal>,
 }
 
 fn insight_from_state(dir: &Path, st: &GoalState, now: i64) -> InsightGoal {
@@ -8481,6 +8828,9 @@ fn insight_from_state(dir: &Path, st: &GoalState, now: i64) -> InsightGoal {
     } else {
         0.0
     };
+    let model_calls: u64 = st.tasks.iter().map(|t| t.model_calls).sum();
+    let tool_calls: u64 = st.tasks.iter().map(|t| t.tool_calls).sum();
+    let context_sum: u64 = st.tasks.iter().map(|t| t.context_sum_tokens).sum();
     InsightGoal {
         name,
         dir: dir.to_string_lossy().to_string(),
@@ -8496,6 +8846,13 @@ fn insight_from_state(dir: &Path, st: &GoalState, now: i64) -> InsightGoal {
         context_tokens: st.context_tokens,
         context_peak_tokens: st.context_peak_tokens,
         deduped_records: st.deduped_records,
+        model_calls,
+        tool_calls,
+        avg_context_per_call: if model_calls == 0 {
+            0
+        } else {
+            context_sum / model_calls
+        },
         nudge_no_progress_count: st.nudge_no_progress_count,
         bound_tmux_session: st.bound_tmux_session.clone(),
         stale_days,
@@ -8525,17 +8882,45 @@ pub(crate) fn build_insights(
         if st.budget.turns_used == 0 && st.budget.tokens_used == 0 {
             out.goals_without_token_stats += 1;
         }
+        out.model_calls_total += g.model_calls;
+        out.tool_calls_total += g.tool_calls;
         if st.lifecycle == "pursuing" && g.stale_days >= 1.0 {
             out.stale_pursuing.push(g.clone());
         }
         goals.push(g);
     }
+    out.avg_context_per_call = if out.model_calls_total == 0 {
+        0
+    } else {
+        let sum: u64 = goals
+            .iter()
+            .map(|g| g.avg_context_per_call * g.model_calls)
+            .sum();
+        sum / out.model_calls_total
+    };
+    out.tools_per_call = if out.model_calls_total == 0 {
+        0.0
+    } else {
+        out.tool_calls_total as f64 / out.model_calls_total as f64
+    };
     out.avg_note_chars = if out.evidence == 0 {
         0
     } else {
         let sum: usize = goals.iter().map(|g| g.avg_note_chars * g.evidence).sum();
         sum / out.evidence
     };
+    // 上下文最重的 goal：每往返平均上下文最高的前 N（token 成本的主要乘数）
+    let mut heavy: Vec<InsightGoal> = goals
+        .iter()
+        .filter(|g| g.model_calls > 0)
+        .cloned()
+        .collect();
+    heavy.sort_by(|a, b| {
+        b.avg_context_per_call
+            .cmp(&a.avg_context_per_call)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    out.context_heavy_top = heavy.into_iter().take(top).collect();
     goals.sort_by(|a, b| {
         b.tokens_used
             .cmp(&a.tokens_used)
@@ -8591,6 +8976,23 @@ pub(crate) fn build_insights(
             out.goals_without_token_stats
         ));
     }
+    if out.model_calls_total > 0 && out.tools_per_call < 1.5 {
+        out.suggestions.push(format!(
+            "token 主要成本是「往返次数 × 每往返上下文」：当前平均每往返只有 {:.2} 个工具调用、每往返平均上下文 {} tokens——把互不依赖的查证/编辑合并到同一轮，减少往返比压缩提示更省 token",
+            out.tools_per_call, out.avg_context_per_call
+        ));
+    }
+    if !out.context_heavy_top.is_empty()
+        && out.avg_context_per_call > 0
+        && out.context_heavy_top[0].avg_context_per_call >= out.avg_context_per_call * 2
+    {
+        let g = &out.context_heavy_top[0];
+        out.suggestions.push(format!(
+            "上下文最重：{}（{}）每往返平均上下文 {} tokens，是全机均值 {} 的 {:.1} 倍——该 goal 可能反复整篇读大文件或长时间不 rotate",
+            g.name, g.dir, g.avg_context_per_call, out.avg_context_per_call,
+            g.avg_context_per_call as f64 / out.avg_context_per_call as f64
+        ));
+    }
     if !out.stale_pursuing.is_empty() {
         out.suggestions.push(format!(
             "{} 个 pursuing goal 超过 1 天无证据进展（最久 {:.1} 天）——确认对应会话/人工接管状态，或 `goal pause` 避免继续消耗",
@@ -8619,6 +9021,28 @@ fn render_insights(ins: &Insights) -> String {
         "token 合计：{}；证据 {} 条 / 标准 {} 条；证据平均 {} 字 / 最长 {} 字；无 token 统计 {} 个\n",
         ins.total_tokens, ins.evidence, ins.criteria, ins.avg_note_chars, ins.max_note_chars, ins.goals_without_token_stats
     ));
+    out.push_str(&format!(
+        "token 归因：模型往返 {} 次；工具调用 {} 次；每往返工具 {:.2} 个；每往返平均上下文 {} tokens\n",
+        ins.model_calls_total, ins.tool_calls_total, ins.tools_per_call, ins.avg_context_per_call
+    ));
+    if !ins.context_heavy_top.is_empty() {
+        out.push_str("每往返上下文最重：\n");
+        for g in &ins.context_heavy_top {
+            out.push_str(&format!(
+                "  {:>8} tok/往返  calls={:<5} tools/call={:.2}  {:<10} {}（{}）\n",
+                g.avg_context_per_call,
+                g.model_calls,
+                if g.model_calls == 0 {
+                    0.0
+                } else {
+                    g.tool_calls as f64 / g.model_calls as f64
+                },
+                g.lifecycle,
+                g.name,
+                g.dir
+            ));
+        }
+    }
     out.push_str("token 消耗 TOP：\n");
     for g in &ins.token_top {
         out.push_str(&format!(
@@ -8711,18 +9135,738 @@ fn cmd_insights(dir: &Path, rest: &[String]) -> Result<i32, String> {
         .unwrap_or(10);
     let now = now_secs();
     let states = scan_goal_states(dir);
-    let log_path = crate::launch::goal_state_dir().join("goal-watchdog.log");
-    let wd_lines: Vec<String> = std::fs::read_to_string(&log_path)
-        .unwrap_or_default()
-        .lines()
-        .map(|l| l.to_string())
-        .filter(|l| !l.trim().is_empty())
-        .collect();
+    let log_path = crate::goallog::watchdog_log_path();
+    // 兼容轮转后的 watchdog 日志：从最旧分片到当前主文件全部读入
+    let wd_lines: Vec<String> = crate::events::read_all_lines(&log_path);
     let ins = build_insights(&states, &wd_lines, now, top);
     if json {
         println!("{}", serde_json::to_string_pretty(&ins).unwrap());
     } else {
         print!("{}", render_insights(&ins));
+    }
+    Ok(0)
+}
+
+// ---------------------------------------------------------------------------
+// logs：查看结构化操作/运行日志（goal.log / goal-watchdog.log）与磁盘占用、清理归档
+// ---------------------------------------------------------------------------
+
+/// 人类可读字节数（1024 进制，保留 1 位小数）。
+fn fmt_bytes_human(n: u64) -> String {
+    if n < 1024 {
+        return format!("{n} B");
+    }
+    let mut v = n as f64;
+    let mut unit = "KiB";
+    for u in ["KiB", "MiB", "GiB", "TiB"] {
+        v /= 1024.0;
+        unit = u;
+        if v < 1024.0 {
+            break;
+        }
+    }
+    format!("{v:.1} {unit}")
+}
+
+/// 取全部出现的 `--key value` / `--key=value` 值（支持重复参数与逗号分隔多值）。
+fn arg_values_all(rest: &[String], key: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < rest.len() {
+        if rest[i] == key {
+            if let Some(v) = rest.get(i + 1) {
+                out.push(v.clone());
+                i += 2;
+                continue;
+            }
+        } else if let Some(v) = rest[i].strip_prefix(&format!("{key}=")) {
+            out.push(v.to_string());
+        }
+        i += 1;
+    }
+    let mut flat = Vec::new();
+    for v in out {
+        for part in v.split(',') {
+            let p = part.trim();
+            if !p.is_empty() {
+                flat.push(p.to_string());
+            }
+        }
+    }
+    flat
+}
+
+/// 看门狗文本日志行里的目录（`[时间] 目录 会话 动作 任务 — 说明` 的第二列）。
+fn watchdog_line_dir(line: &str) -> Option<&str> {
+    let rest = line.trim().strip_prefix('[')?;
+    let (_, rest) = rest.split_once("] ")?;
+    rest.split_whitespace().next()
+}
+
+/// 看门狗文本日志行里的 tmux 会话名（第三列）。
+fn watchdog_line_session(line: &str) -> Option<&str> {
+    let rest = line.trim().strip_prefix('[')?;
+    let (_, rest) = rest.split_once("] ")?;
+    rest.split_whitespace().nth(1)
+}
+
+/// 当前操作范围内的项目目录：默认只有当前项目；`--all` 时加上 registry 登记的全部项目目录。
+fn project_dirs_scope(cwd: &Path, all: bool) -> Vec<PathBuf> {
+    let resolved = resolve_project_dir(cwd);
+    let mut dirs = vec![resolved];
+    if !all {
+        return dirs;
+    }
+    let reg = crate::store::Registry::load();
+    for rec in &reg.sessions {
+        if rec.dir.is_empty() {
+            continue;
+        }
+        if !dirs
+            .iter()
+            .any(|d| same_dir(&d.to_string_lossy(), rec.dir.as_str()))
+        {
+            dirs.push(PathBuf::from(&rec.dir));
+        }
+    }
+    dirs
+}
+
+/// 项目下所有归档目录：各会话的 `.vibe-anchor/goal/sessions/<sid>/archive/` 与旧版根 `archive/`。
+fn archive_dirs_for_project(project: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let root = root_goal_dir(project);
+    let legacy = root.join("archive");
+    if legacy.is_dir() {
+        out.push(legacy);
+    }
+    let sroot = root.join("sessions");
+    if let Ok(rd) = std::fs::read_dir(&sroot) {
+        let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        dirs.sort();
+        for s in dirs {
+            let ad = s.join("archive");
+            if ad.is_dir() {
+                out.push(ad);
+            }
+        }
+    }
+    out
+}
+
+/// 单个归档目录的文件份数与总字节。
+fn dir_file_stats(ad: &Path) -> (usize, u64) {
+    let mut n = 0usize;
+    let mut bytes = 0u64;
+    if let Ok(rd) = std::fs::read_dir(ad) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_file()
+                && let Ok(m) = std::fs::metadata(&p)
+            {
+                n += 1;
+                bytes = bytes.saturating_add(m.len());
+            }
+        }
+    }
+    (n, bytes)
+}
+
+/// 把一条 goal.log 事件格式化为面向人的可读单行摘要（cmd/history/validate/hook/watchdog/archive 各有格式）。
+fn log_entry_line(v: &serde_json::Value) -> String {
+    let ts = v.get("ts").and_then(|x| x.as_i64()).unwrap_or(0);
+    let time = v
+        .get("time")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| crate::util::fmt_time(ts));
+    let role = v.get("role").and_then(|x| x.as_str()).unwrap_or("?");
+    let ev = v.get("event").and_then(|x| x.as_str()).unwrap_or("?");
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("");
+    let detail = s("detail").replace('\n', " ");
+    let body = match ev {
+        "cmd" => {
+            let mut b = format!(
+                "{} {} {}ms",
+                s("cmd"),
+                s("outcome"),
+                v.get("duration_ms").and_then(|x| x.as_u64()).unwrap_or(0)
+            );
+            let g = s("goal_id");
+            if !g.is_empty() {
+                b.push_str(&format!(" goal={g}"));
+            }
+            let sid = s("session_id");
+            if !sid.is_empty() {
+                b.push_str(&format!(" session={sid}"));
+            }
+            if let Some(e) = v.get("error").and_then(|x| x.as_str()) {
+                if !e.is_empty() {
+                    b.push_str(&format!(" 错误：{e}"));
+                }
+            }
+            let argv = s("argv_sanitized");
+            if !argv.is_empty() {
+                b.push_str(&format!(" argv=[{argv}]"));
+            }
+            b
+        }
+        "history" => {
+            let mut b = s("history_event").to_string();
+            if !detail.is_empty() {
+                b.push_str(&format!(" — {detail}"));
+            }
+            let g = s("goal_id");
+            if !g.is_empty() {
+                b.push_str(&format!(" goal={g}"));
+            }
+            let c = s("cursor");
+            if !c.is_empty() {
+                b.push_str(&format!(" cursor={c}"));
+            }
+            b
+        }
+        "validate" => {
+            let mut b = format!(
+                "{} {}ms cmd=[{}]",
+                s("outcome"),
+                v.get("duration_ms").and_then(|x| x.as_u64()).unwrap_or(0),
+                s("cmd")
+            );
+            if !detail.is_empty() {
+                b.push_str(&format!(" — {detail}"));
+            }
+            b
+        }
+        "hook" => {
+            let mut b = format!("decision={}", s("decision"));
+            if !detail.is_empty() {
+                b.push_str(&format!(" — {detail}"));
+            }
+            let g = s("goal_id");
+            if !g.is_empty() {
+                b.push_str(&format!(" goal={g}"));
+            }
+            let c = s("cursor");
+            if !c.is_empty() {
+                b.push_str(&format!(" cursor={c}"));
+            }
+            if let Some(tu) = v.get("turns_used").and_then(|x| x.as_u64()) {
+                let tm = v.get("turns_max").and_then(|x| x.as_u64()).unwrap_or(0);
+                b.push_str(&format!(" turns={tu}/{tm}"));
+            }
+            b
+        }
+        "watchdog" => {
+            let mut b = s("action").to_string();
+            let sess = s("session");
+            if !sess.is_empty() {
+                b.push_str(&format!(" session={sess}"));
+            }
+            let g = s("goal_id");
+            if !g.is_empty() {
+                b.push_str(&format!(" goal={g}"));
+            }
+            let c = s("cursor");
+            if !c.is_empty() {
+                b.push_str(&format!(" cursor={c}"));
+            }
+            if !detail.is_empty() {
+                b.push_str(&format!(" — {detail}"));
+            }
+            b
+        }
+        "archive" => {
+            let mut b = detail.clone();
+            if s("op") == "prune" {
+                b = format!("prune — {b}");
+            }
+            if b.is_empty() {
+                b = "归档记录".into();
+            }
+            b
+        }
+        _ => {
+            if detail.is_empty() {
+                s("cmd").to_string()
+            } else {
+                detail.clone()
+            }
+        }
+    };
+    format!("{time} [{ev} {role}] {body}")
+}
+
+const LOGS_USAGE: &str = "\
+用法：vibe-goal logs [选项]
+
+查看 vibe-goal 结构化日志（~/.local/state/vibe-goal/goal.log，JSON Lines，含轮转分片 goal.log.1..N）。
+默认只显示当前项目的记录、最近 50 条。
+
+选项：
+  --tail N             只显示最近 N 条（0 = 全部；默认 50）
+  --all                不按当前项目过滤（显示所有项目）
+  --event <名称>       按事件类型过滤（cmd/history/validate/hook/watchdog/archive，逗号可多选）
+  --goal <GOAL_ID>     按 goal ID 过滤
+  --session <会话>     按 session_id / tmux 会话名过滤
+  --cmd <子命令>       只看 cmd 事件里指定子命令（如 start、finish）
+  --json               输出原始 JSON 行（不做可读格式化）
+  --watchdog           查看 goal-watchdog.log 文本（含轮转分片 .1..N）
+  --stats [--json]     查看各日志/归档的磁盘占用与 [logging] 上限
+  --prune [--all]      立即清理归档（当前项目；加 --all 则所有项目），打印释放量
+  --dir <路径>         指定项目目录（默认当前目录）
+  -h, --help           显示本帮助
+
+配置：~/.config/vibe-anchor/config.toml 的 [logging] 段（goal_log_mb/goal_log_keep、
+events_log_mb/events_log_keep、watchdog_log_mb/watchdog_log_keep、archive_keep、
+archive_max_mb、max_total_mb）。
+";
+
+fn cmd_logs(dir: &Path, rest: &[String]) -> Result<i32, String> {
+    if rest.iter().any(|a| a == "-h" || a == "--help") {
+        print!("{LOGS_USAGE}");
+        return Ok(0);
+    }
+    // 参数白名单校验（未知参数直接报错，避免拼错时静默忽略）
+    let value_flags = ["--tail", "--event", "--goal", "--session", "--cmd", "--dir"];
+    let bool_flags = [
+        "--all",
+        "--json",
+        "--watchdog",
+        "--stats",
+        "--prune",
+        "--help",
+        "-h",
+    ];
+    let mut i = 0usize;
+    while i < rest.len() {
+        let a = &rest[i];
+        if bool_flags.contains(&a.as_str()) {
+            i += 1;
+            continue;
+        }
+        if value_flags.contains(&a.as_str()) {
+            if rest.get(i + 1).is_none() {
+                return Err(format!("{a} 需要跟一个值"));
+            }
+            i += 2;
+            continue;
+        }
+        if value_flags.iter().any(|f| a.starts_with(&format!("{f}="))) {
+            i += 1;
+            continue;
+        }
+        if a.starts_with('-') {
+            return Err(format!("logs 未知参数：{a}\n\n{LOGS_USAGE}"));
+        }
+        return Err(format!("logs 不接受位置参数：{a}\n\n{LOGS_USAGE}"));
+    }
+    let all = rest.iter().any(|a| a == "--all");
+    let json = rest.iter().any(|a| a == "--json");
+    let watchdog = rest.iter().any(|a| a == "--watchdog");
+    let stats = rest.iter().any(|a| a == "--stats");
+    let prune = rest.iter().any(|a| a == "--prune");
+    let tail: usize = match arg_value(rest, "--tail") {
+        Some(v) => v
+            .parse::<usize>()
+            .map_err(|_| format!("--tail 需要非负整数：{v}"))?,
+        None => 50,
+    };
+    let base_dir = match arg_value(rest, "--dir") {
+        Some(d) => PathBuf::from(d),
+        None => dir.to_path_buf(),
+    };
+    let project = resolve_project_dir(&base_dir);
+    let self_dir = project.to_string_lossy().to_string();
+
+    if prune {
+        return cmd_logs_prune(&project, all, json);
+    }
+    if stats {
+        return cmd_logs_stats(&project, all, json);
+    }
+    let events_filter = arg_values_all(rest, "--event");
+    let goals = arg_values_all(rest, "--goal");
+    let sessions = arg_values_all(rest, "--session");
+    let cmds = arg_values_all(rest, "--cmd");
+
+    if watchdog {
+        let wd_path = crate::goallog::watchdog_log_path();
+        let wd_files: Vec<serde_json::Value> = crate::events::log_files_old_to_new(&wd_path)
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "path": p.to_string_lossy(),
+                    "bytes": std::fs::metadata(p).map(|m| m.len()).unwrap_or(0),
+                })
+            })
+            .collect();
+        let raw = crate::events::read_all_lines(&wd_path);
+        let mut matched: Vec<String> = Vec::new();
+        for l in raw {
+            if !all {
+                let ok = watchdog_line_dir(&l)
+                    .map(|d| same_dir(d, &self_dir))
+                    .unwrap_or(false);
+                if !ok {
+                    continue;
+                }
+            }
+            if !sessions.is_empty() {
+                let sess = watchdog_line_session(&l).unwrap_or("");
+                if !sessions.iter().any(|f| f == sess) {
+                    continue;
+                }
+            }
+            matched.push(l);
+        }
+        let slice: &[String] = if tail == 0 || matched.len() <= tail {
+            &matched
+        } else {
+            &matched[matched.len() - tail..]
+        };
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "path": wd_path.to_string_lossy(),
+                    "files": wd_files,
+                    "lines": slice,
+                }))
+                .unwrap()
+            );
+        } else {
+            if slice.is_empty() {
+                println!("（没有匹配的看门狗日志：{}）", wd_path.display());
+            }
+            for l in slice {
+                println!("{l}");
+            }
+        }
+        return Ok(0);
+    }
+
+    let log_path = crate::goallog::goal_log_path();
+    let raw = crate::events::read_all_lines(&log_path);
+    let mut matched: Vec<(serde_json::Value, String)> = Vec::new();
+    for line in raw {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue; // 坏行/非 JSON 行容错跳过
+        };
+        let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("");
+        if !all && !same_dir(s("dir"), &self_dir) {
+            continue;
+        }
+        if !events_filter.is_empty() && !events_filter.iter().any(|f| f == s("event")) {
+            continue;
+        }
+        if !goals.is_empty() && !goals.iter().any(|f| f == s("goal_id")) {
+            continue;
+        }
+        if !sessions.is_empty() {
+            let hit = [s("session_id"), s("session"), s("caller_session")]
+                .iter()
+                .any(|x| !x.is_empty() && sessions.iter().any(|f| f == x));
+            if !hit {
+                continue;
+            }
+        }
+        if !cmds.is_empty() {
+            if s("event") != "cmd" || !cmds.iter().any(|f| f == s("cmd")) {
+                continue;
+            }
+        }
+        matched.push((v, line));
+    }
+    let slice = if tail == 0 || matched.len() <= tail {
+        &matched[..]
+    } else {
+        &matched[matched.len() - tail..]
+    };
+    if json {
+        for (_, line) in slice {
+            println!("{line}");
+        }
+        return Ok(0);
+    }
+    if slice.is_empty() {
+        println!("（没有匹配的日志：{}）", log_path.display());
+        return Ok(0);
+    }
+    let scope = if all {
+        "全部项目".to_string()
+    } else {
+        format!("项目 {}", project.display())
+    };
+    println!(
+        "vibe-goal 日志（{scope}；显示最近 {} 条，共匹配 {} 条；源：{}）",
+        slice.len(),
+        matched.len(),
+        log_path.display()
+    );
+    for (v, _) in slice {
+        println!("{}", log_entry_line(v));
+    }
+    Ok(0)
+}
+
+/// `logs --prune [--all]`：按 [logging] 的 archive_keep / archive_max_mb 立即清理归档。
+fn cmd_logs_prune(project: &Path, all: bool, json: bool) -> Result<i32, String> {
+    let lg = crate::config::Config::load()
+        .map(|c| c.logging)
+        .unwrap_or_default();
+    let dirs = project_dirs_scope(project, all);
+    let mut total = ArchivePruneStats::default();
+    let mut projects_report: Vec<serde_json::Value> = Vec::new();
+    let mut per_project_text: Vec<String> = Vec::new();
+    for pd in &dirs {
+        let mut proj_rm = 0usize;
+        let mut proj_rm_bytes = 0u64;
+        for ad in archive_dirs_for_project(pd) {
+            let s = prune_archive_dir(&ad, &lg);
+            if s.files_removed > 0 {
+                proj_rm += s.files_removed;
+                proj_rm_bytes = proj_rm_bytes.saturating_add(s.bytes_removed);
+            }
+            total.files_removed += s.files_removed;
+            total.bytes_removed = total.bytes_removed.saturating_add(s.bytes_removed);
+            total.files_kept += s.files_kept;
+            total.bytes_kept = total.bytes_kept.saturating_add(s.bytes_kept);
+        }
+        if proj_rm > 0 {
+            crate::goallog::log(
+                "archive",
+                &format!(
+                    "prune 清理旧归档 {} 份 / {} 字节",
+                    proj_rm,
+                    fmt_bytes_human(proj_rm_bytes)
+                ),
+                serde_json::json!({
+                    "op": "prune",
+                    "dir": pd.to_string_lossy(),
+                    "removed": proj_rm,
+                    "removed_bytes": proj_rm_bytes,
+                    "keep": lg.archive_keep,
+                    "max_bytes": lg.archive_max_bytes(),
+                }),
+            );
+            projects_report.push(serde_json::json!({
+                "dir": pd.to_string_lossy(),
+                "files_removed": proj_rm,
+                "bytes_removed": proj_rm_bytes,
+            }));
+            per_project_text.push(format!(
+                "  {} — 删除 {} 份 / {}",
+                pd.display(),
+                proj_rm,
+                fmt_bytes_human(proj_rm_bytes)
+            ));
+        }
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "projects": projects_report,
+                "files_removed": total.files_removed,
+                "bytes_removed": total.bytes_removed,
+                "files_kept": total.files_kept,
+                "bytes_kept": total.bytes_kept,
+                "archive_keep": lg.archive_keep,
+                "archive_max_mb": lg.archive_max_mb,
+            }))
+            .unwrap()
+        );
+    } else if total.files_removed == 0 {
+        println!(
+            "已清理归档：无需清理（删除 0 份；保留 {} 份 / {}）",
+            total.files_kept,
+            fmt_bytes_human(total.bytes_kept)
+        );
+    } else {
+        println!(
+            "已清理归档：删除 {} 份 / {}；保留 {} 份 / {}（每目录 ≤{} 份、≤{} MiB，至少保留最新 1 份）",
+            total.files_removed,
+            fmt_bytes_human(total.bytes_removed),
+            total.files_kept,
+            fmt_bytes_human(total.bytes_kept),
+            lg.archive_keep,
+            lg.archive_max_mb
+        );
+        for l in per_project_text {
+            println!("{l}");
+        }
+    }
+    Ok(0)
+}
+
+/// `logs --stats [--json]`：输出各日志/归档占用与 [logging] 上限。
+fn cmd_logs_stats(project: &Path, all: bool, json: bool) -> Result<i32, String> {
+    let lg = crate::config::Config::load()
+        .map(|c| c.logging)
+        .unwrap_or_default();
+    let goal_path = crate::goallog::goal_log_path();
+    let wd_path = crate::goallog::watchdog_log_path();
+    let events_path = crate::events::events_path();
+    let (goal_bytes, goal_files) = crate::goallog::log_family_bytes(&goal_path);
+    let (wd_bytes, wd_files) = crate::goallog::log_family_bytes(&wd_path);
+    let (ev_bytes, ev_files) = crate::goallog::log_family_bytes(&events_path);
+    let dirs = project_dirs_scope(project, all);
+    let mut arch_dirs = 0usize;
+    let mut arch_files = 0usize;
+    let mut arch_bytes = 0u64;
+    let mut per_project: Vec<(PathBuf, usize, u64)> = Vec::new();
+    for pd in &dirs {
+        let mut p_files = 0usize;
+        let mut p_bytes = 0u64;
+        for ad in archive_dirs_for_project(pd) {
+            let (n, b) = dir_file_stats(&ad);
+            arch_dirs += 1;
+            p_files += n;
+            p_bytes = p_bytes.saturating_add(b);
+            arch_files += n;
+            arch_bytes = arch_bytes.saturating_add(b);
+        }
+        if p_files > 0 {
+            per_project.push((pd.clone(), p_files, p_bytes));
+        }
+    }
+    let files_json = |files: &[(PathBuf, u64)]| -> Vec<serde_json::Value> {
+        files
+            .iter()
+            .map(|(p, b)| serde_json::json!({"path": p.to_string_lossy(), "bytes": b}))
+            .collect()
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "logging": lg,
+                "skills_note": "limit fields in MiB; 0 means disabled",
+                "goal_log": {
+                    "path": goal_path.to_string_lossy(),
+                    "total_bytes": goal_bytes,
+                    "limit_bytes": lg.goal_max_bytes(),
+                    "keep": lg.goal_log_keep,
+                    "files": files_json(&goal_files),
+                },
+                "watchdog_log": {
+                    "path": wd_path.to_string_lossy(),
+                    "total_bytes": wd_bytes,
+                    "limit_bytes": lg.watchdog_max_bytes(),
+                    "keep": lg.watchdog_log_keep,
+                    "files": files_json(&wd_files),
+                },
+                "events_log": {
+                    "path": events_path.to_string_lossy(),
+                    "total_bytes": ev_bytes,
+                    "limit_bytes": lg.events_max_bytes(),
+                    "keep": lg.events_log_keep,
+                    "files": files_json(&ev_files),
+                },
+                "total_bytes": goal_bytes + wd_bytes,
+                "max_total_bytes": lg.max_total_bytes(),
+                "archive": {
+                    "dirs": arch_dirs,
+                    "files": arch_files,
+                    "bytes": arch_bytes,
+                    "archive_keep": lg.archive_keep,
+                    "archive_max_bytes": lg.archive_max_bytes(),
+                    "projects": per_project.iter().map(|(p, n, b)| serde_json::json!({
+                        "dir": p.to_string_lossy(),
+                        "files": n,
+                        "bytes": b,
+                    })).collect::<Vec<_>>(),
+                },
+            }))
+            .unwrap()
+        );
+        return Ok(0);
+    }
+    let scope = if all {
+        format!("全部项目（{} 个）", dirs.len())
+    } else {
+        format!("项目 {}", project.display())
+    };
+    let limit_txt = |mb: u64, keep: u32| -> String {
+        if mb == 0 {
+            format!("不按大小轮转（保留 {keep} 份）")
+        } else {
+            format!("轮转 {mb} MiB × {keep} 份")
+        }
+    };
+    let print_files = |label: &str, total: u64, files: &[(PathBuf, u64)], lim: String| {
+        let n = files.len();
+        println!(
+            "  {label:<18} {:>10}  （{n} 个文件；{lim}）",
+            fmt_bytes_human(total)
+        );
+        for (p, b) in files {
+            let name = p
+                .file_name()
+                .map(|x| x.to_string_lossy().to_string())
+                .unwrap_or_default();
+            println!(
+                "      {name:<28} {:>10}  {}",
+                fmt_bytes_human(*b),
+                p.display()
+            );
+        }
+    };
+    println!("vibe-goal 日志占用与上限（{scope}）");
+    print_files(
+        "goal.log",
+        goal_bytes,
+        &goal_files,
+        limit_txt(lg.goal_log_mb, lg.goal_log_keep),
+    );
+    print_files(
+        "goal-watchdog.log",
+        wd_bytes,
+        &wd_files,
+        limit_txt(lg.watchdog_log_mb, lg.watchdog_log_keep),
+    );
+    let total_cap = if lg.max_total_mb == 0 {
+        "不限制".to_string()
+    } else {
+        format!("{}（未超限）", fmt_bytes_human(lg.max_total_bytes()))
+    };
+    if lg.max_total_mb != 0 && goal_bytes + wd_bytes > lg.max_total_bytes() {
+        println!(
+            "  goal+watchdog 合计 {:>10} / 总上限 {}（已超限，下次写入会从最旧分片删起）",
+            fmt_bytes_human(goal_bytes + wd_bytes),
+            fmt_bytes_human(lg.max_total_bytes())
+        );
+    } else {
+        println!(
+            "  goal+watchdog 合计 {:>10} / 总上限 {total_cap}",
+            fmt_bytes_human(goal_bytes + wd_bytes)
+        );
+    }
+    print_files(
+        "events.log",
+        ev_bytes,
+        &ev_files,
+        format!(
+            "{}；与 vibe-anchor 共享",
+            limit_txt(lg.events_log_mb, lg.events_log_keep)
+        ),
+    );
+    println!(
+        "  {:<18} {:>10}  （{arch_dirs} 个归档目录 / {arch_files} 份；每目录保留 ≤{keep} 份、≤{max} MiB，至少保留最新 1 份）",
+        "archive",
+        fmt_bytes_human(arch_bytes),
+        keep = lg.archive_keep,
+        max = lg.archive_max_mb
+    );
+    for (pd, n, b) in &per_project {
+        println!(
+            "      {} — {} 份 / {}",
+            pd.display(),
+            n,
+            fmt_bytes_human(*b)
+        );
     }
     Ok(0)
 }
@@ -9023,7 +10167,8 @@ pub(crate) fn usage_tokens(u: &serde_json::Value) -> u64 {
     .sum()
 }
 
-/// tally_new_tokens 的完整结果：预算 token、最近一次请求上下文、去重掉的重复记录数。
+/// tally_new_tokens 的完整结果：预算 token、最近一次请求上下文、去重掉的重复记录数、
+/// 以及本次新增的模型往返数/工具调用数/上下文累计（token 成本 ≈ 往返次数 × 单轮上下文）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct TallyDelta {
     /// 计入预算的新增 token（input + output + cache_creation + cache_read，按 message.id 去重后）
@@ -9032,6 +10177,12 @@ pub(crate) struct TallyDelta {
     pub context_tokens: u64,
     /// 因与上一条 assistant 记录同 message.id 而被去重的记录条数
     pub deduped: u64,
+    /// 本次新增的模型往返次数（去重后计入的 assistant message 数）
+    pub model_calls: u64,
+    /// 本次新增的工具调用次数（这些 message 的 content 里 tool_use 块条数）
+    pub tool_calls: u64,
+    /// 本次新增的上下文累计（每个往返记一次该次请求的 input + cache_creation + cache_read）
+    pub context_sum: u64,
 }
 
 /// 一次模型请求的上下文 token 数：input + cache_creation + cache_read（不含 output）。
@@ -9044,6 +10195,19 @@ pub(crate) fn context_tokens_of(u: &serde_json::Value) -> u64 {
     .iter()
     .map(|k| u.get(*k).and_then(|x| x.as_u64()).unwrap_or(0))
     .sum()
+}
+
+/// assistant message 的 content 里 `type=="tool_use"` 块条数（content 为字符串/缺失 → 0）。
+pub(crate) fn count_tool_use_blocks(content: Option<&serde_json::Value>) -> u64 {
+    content
+        .and_then(|c| c.as_array())
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter(|b| b.get("type").and_then(|x| x.as_str()) == Some("tool_use"))
+                .count() as u64
+        })
+        .unwrap_or(0)
 }
 
 /// 增量读取 transcript 统计 token。
@@ -9103,6 +10267,10 @@ pub(crate) fn tally_new_tokens_ex(
                     if ctx > 0 {
                         out.context_tokens = ctx;
                     }
+                    out.model_calls += 1;
+                    out.context_sum += ctx;
+                    out.tool_calls +=
+                        count_tool_use_blocks(v.get("message").and_then(|m| m.get("content")));
                 }
             }
         }
@@ -9128,6 +10296,7 @@ pub(crate) fn sync_transcript_tokens(st: &mut GoalState) -> bool {
     let changed = d.tokens > 0
         || d.deduped > 0
         || d.context_tokens > 0
+        || d.model_calls > 0
         || off != st.transcript_offset
         || last_id != st.tally_last_msg_id;
     st.budget.tokens_used += d.tokens;
@@ -9137,8 +10306,22 @@ pub(crate) fn sync_transcript_tokens(st: &mut GoalState) -> bool {
         st.context_tokens = d.context_tokens;
         st.context_peak_tokens = st.context_peak_tokens.max(d.context_tokens);
     }
+    attribute_tally_to_active_task(st, &d);
     st.transcript_offset = off;
     changed
+}
+
+/// 把一次 tally 增量记到当前活跃任务头上（Stop hook 与 sync_transcript_tokens 共用同一入口，
+/// 保证两条路径口径一致）：往返数 / 工具调用数 / 上下文累计。
+pub(crate) fn attribute_tally_to_active_task(st: &mut GoalState, d: &TallyDelta) {
+    if d.model_calls == 0 && d.tool_calls == 0 && d.context_sum == 0 {
+        return;
+    }
+    if let Some(i) = active_task_index(st) {
+        st.tasks[i].model_calls += d.model_calls;
+        st.tasks[i].tool_calls += d.tool_calls;
+        st.tasks[i].context_sum_tokens += d.context_sum;
+    }
 }
 
 /// 兼容旧签名（无去重状态）：仅用于不关心去重的单测/调用。
@@ -9323,33 +10506,55 @@ pub(crate) fn run_validate_with_timeout(
     };
     let out = out_h.join().unwrap_or_default();
     let err = err_h.join().unwrap_or_default();
-    if timed_out {
+    let duration_ms = start.elapsed().as_millis() as u64;
+    let res: Result<String, String> = if timed_out {
         let tail = output_tail(&out, &err, 3, 200);
-        return Err(if tail.is_empty() {
+        Err(if tail.is_empty() {
             format!("`{cmd}` 超时（{timeout_secs}s）已终止")
         } else {
             format!("`{cmd}` 超时（{timeout_secs}s）已终止；最后输出：{tail}")
-        });
-    }
-    match status {
-        Some(st) if st.success() => {
-            let tail = output_tail(&out, &err, 1, 120);
-            Ok(if tail.is_empty() {
-                format!("`{cmd}` exit 0")
-            } else {
-                format!("`{cmd}` exit 0: {tail}")
-            })
+        })
+    } else {
+        match status {
+            Some(st) if st.success() => {
+                let tail = output_tail(&out, &err, 1, 120);
+                Ok(if tail.is_empty() {
+                    format!("`{cmd}` exit 0")
+                } else {
+                    format!("`{cmd}` exit 0: {tail}")
+                })
+            }
+            Some(st) => {
+                let tail = output_tail(&out, &err, 4, 300);
+                Err(if tail.is_empty() {
+                    format!("`{cmd}` 失败（退出码 {:?}）", st.code())
+                } else {
+                    format!("`{cmd}` 失败（退出码 {:?}）：{tail}", st.code())
+                })
+            }
+            None => Err(format!("`{cmd}` 异常终止")),
         }
-        Some(st) => {
-            let tail = output_tail(&out, &err, 4, 300);
-            Err(if tail.is_empty() {
-                format!("`{cmd}` 失败（退出码 {:?}）", st.code())
-            } else {
-                format!("`{cmd}` 失败（退出码 {:?}）：{tail}", st.code())
-            })
-        }
-        None => Err(format!("`{cmd}` 异常终止")),
-    }
+    };
+    let outcome = match (&res, timed_out) {
+        (_, true) => "timeout",
+        (Ok(_), _) => "passed",
+        (Err(_), _) => "failed",
+    };
+    let summary = match &res {
+        Ok(s) | Err(s) => s.chars().take(400).collect::<String>(),
+    };
+    crate::goallog::log(
+        "validate",
+        &summary,
+        serde_json::json!({
+            "dir": dir.to_string_lossy(),
+            "cmd": cmd,
+            "outcome": outcome,
+            "duration_ms": duration_ms,
+            "summary": summary,
+        }),
+    );
+    res
 }
 
 /// 在项目目录执行 validate 命令；成功返回 Some(摘要)，失败返回 None（兼容旧调用）。
@@ -9481,7 +10686,8 @@ fn cmd_hook_locked(
     }
     let now = now_secs();
 
-    // 1) token 统计（按 message.id 去重；同时记录最近一次请求的上下文 token 数与峰值）
+    // 1) token 统计（按 message.id 去重；同时记录最近一次请求的上下文 token 数与峰值，
+    //    并把往返数/工具调用数记到当前任务头上——与 sync_transcript_tokens 同一入口）
     if !st.transcript_path.is_empty() {
         let p = PathBuf::from(&st.transcript_path);
         let mut off = st.transcript_offset;
@@ -9494,6 +10700,7 @@ fn cmd_hook_locked(
             st.context_tokens = d.context_tokens;
             st.context_peak_tokens = st.context_peak_tokens.max(d.context_tokens);
         }
+        attribute_tally_to_active_task(&mut st, &d);
         st.transcript_offset = off;
     }
 
@@ -9644,6 +10851,17 @@ fn cmd_hook_locked(
     // 3) 如果生命周期已经结束：保存并输出 systemMessage，放行
     if st.lifecycle == L_ACHIEVED {
         save_state(&dir, &st)?;
+        crate::goallog::log(
+            "hook",
+            "achieved：全部任务已验收完成",
+            serde_json::json!({
+                "decision": "achieved",
+                "dir": dir.to_string_lossy(),
+                "goal_id": st.goal_id,
+                "session_id": st.session_id,
+                "cursor": st.cursor,
+            }),
+        );
         // 达成后的最后一条消息带上最终汇报模板，让模型按固定四段写给用户，而不是零碎要点堆砌。
         let summary = render_delivery_summary(&st, now);
         println!(
@@ -9654,6 +10872,17 @@ fn cmd_hook_locked(
     }
     if st.lifecycle == L_UNMET {
         save_state(&dir, &st)?;
+        crate::goallog::log(
+            "hook",
+            "unmet：goal 未达成",
+            serde_json::json!({
+                "decision": "unmet",
+                "dir": dir.to_string_lossy(),
+                "goal_id": st.goal_id,
+                "session_id": st.session_id,
+                "cursor": st.cursor,
+            }),
+        );
         let r = st.ended_reason.clone().unwrap_or_default();
         println!(
             "{}",
@@ -9673,6 +10902,18 @@ fn cmd_hook_locked(
         st.ended_reason = Some(detail);
         push_history(&mut st, "budget-limited", axis);
         save_state(&dir, &st)?;
+        crate::goallog::log(
+            "hook",
+            &format!("budget-limited：{axis}"),
+            serde_json::json!({
+                "decision": "budget-limited",
+                "axis": axis,
+                "dir": dir.to_string_lossy(),
+                "goal_id": st.goal_id,
+                "session_id": st.session_id,
+                "cursor": st.cursor,
+            }),
+        );
         println!(
             "{}",
             serde_json::json!({"systemMessage": format!("⛔ vibe-goal 预算耗尽（{axis}），已停止自动续跑：{}。可用 `vibe-goal extend` 或 `goal status` 查看。", st.ended_reason.clone().unwrap_or_default())})
@@ -9697,6 +10938,18 @@ fn cmd_hook_locked(
         );
         push_history(&mut st, "auto-paused", &note);
         save_state(&dir, &st)?;
+        crate::goallog::log(
+            "hook",
+            &format!("auto-paused：{note}"),
+            serde_json::json!({
+                "decision": "auto-paused",
+                "dir": dir.to_string_lossy(),
+                "goal_id": st.goal_id,
+                "session_id": st.session_id,
+                "cursor": st.cursor,
+                "consecutive_blocks": st.consecutive_blocks,
+            }),
+        );
         println!(
             "{}",
             serde_json::json!({"systemMessage": format!(
@@ -9710,6 +10963,22 @@ fn cmd_hook_locked(
     // 5) 还有预算：消耗一轮并 block，把当前任务与续跑指示喂回
     st.budget.turns_used += 1;
     save_state(&dir, &st)?;
+    crate::goallog::log(
+        "hook",
+        &format!(
+            "turn {}/{}：block 续跑",
+            st.budget.turns_used, st.budget.turns_max
+        ),
+        serde_json::json!({
+            "decision": "turn",
+            "dir": dir.to_string_lossy(),
+            "goal_id": st.goal_id,
+            "session_id": st.session_id,
+            "cursor": st.cursor,
+            "turns_used": st.budget.turns_used,
+            "turns_max": st.budget.turns_max,
+        }),
+    );
     let mut reason = continuation_prompt_for(&st, now);
     for n in &notes {
         reason.push_str("\n注意：");
@@ -9834,13 +11103,14 @@ allowed-tools: ["Bash(vibe-goal:*)", "Read", "Glob", "Grep", "Bash(git:*)", "Bas
   3. **停滞轮数**：有预算上限且连续 5 轮无进展 → 换方案或 `block "原因"`，不要用剩余预算重复同样的尝试；无预算上限的停滞走原有【停滞警告】。
 
 - **给用户的最终汇报**：goal 达成或本轮收尾后给用户的最终回复，先给一句话结论（结果怎样、能不能交付），再按「关键结果 → 验证方式 → 遗留风险/下一步」的顺序展开，全部用连贯的完整中文句子写；禁止零碎要点堆砌、长路径清单和内部术语堆砌（`finish`/`achieve` 达成时会打印 `render_delivery_summary` 模板，照着它写）。
+- **交付链接**：给用户的每个链接/文件位置都必须是能直接点开的绝对 URL 或绝对路径，禁止只写相对路径（含仓库内相对路径）——仓库文件给 `https://github.com/<org>/<repo>/blob/main/<path>`（私有仓库同样给这个链接，交付前用 `gh api repos/<org>/<repo>/contents/<path>` 核对），本机服务给 `http://<IP>:<端口>`，本机文件给 `/home/...` 全路径。
 
 重要：在 goal 处于 pursuing 时（含用户刚发 start 的那一轮），像完整团队一样把任务做完整：
 - 按任务方法论/阶段推进（见续跑提示顶部的【当前阶段 N/M】）；调研 → 方案 → 实现 → 编译 → 测试 → 自审 → 验证 → 回顾，不要只做最小一步就停；
 - 每完成一条验收标准就用 `<evidence criterion="N" note="..."/>` 标签或 `vibe-goal evidence --criterion N "..."` 记证据（多条可用一条命令批量 `--criterion 1 "…" --criterion 2 "…"`）；
 - 全部标准有证据后一条 `vibe-goal finish` 收尾（自动补阶段/自动 review/跑满 validate 轮数/achieve）；也可分开 `goal phase next --all` → `goal achieve`；
 - 无法推进则 `vibe-goal block "..."`；
-- 上下文快满时先落证据，再 `vibe-goal rotate` 换新会话继续同一个 goal。
+- **省 token（token ≈ 往返次数 × 每轮上下文，cache_read 占约 96%）**：一轮内把互不依赖的查证/编辑批量发出（同一条消息里多个工具调用），别一件事一次往返；禁止整文件 dump/整篇 cat，先 grep -n 再 Read 局部或 head/tail；同一文件别反复整篇读写，改完一次跑全量测试；上下文快满先落证据，再 `vibe-goal rotate` 换新会话继续同一个 goal。
 另外 `vibe-goal watchdog` 是兜底驱动：Stop hook 断了（上下文满/退出/卡死）也能靠它把会话拉回来继续跑。
 "#;
 
@@ -10206,18 +11476,21 @@ fn help_text() -> &'static str {
   （不把 start 前历史算进预算）；续跑提示/status 显示三轴百分比，任一 ≥80% 加【预算将尽】强提示；
   watchdog 对已耗尽预算的 pursuing goal 自动置 budget-limited；extend 后重新评估，仍有轴耗尽会报错提示。
 上下文成本：state 记录最近一次请求的上下文 token 数（input+cache_creation+cache_read）与峰值；
-  上下文 ≥150k tokens（GOAL_ROTATE_CONTEXT_TOKENS 可覆盖）或 transcript ≥40MiB 时续跑提示/status 给【上下文将满】，
+  上下文 ≥100k tokens（GOAL_ROTATE_CONTEXT_TOKENS 可覆盖）或 transcript ≥40MiB 时续跑提示/status 给【上下文将满】，
   watchdog 自动 rotate 同样以此为条件（上下文越长每轮 cache_read 越贵）。
 文档落盘：过程性产物（report/retro/review/handoff/audit）留在 `.vibe-anchor/goal/sessions/<sid>/`；长期文档放
   `docs/<类别>/YYYY-MM-DD-<slug>.md`（plans/audits/design/ops/guides/notes/archive），`docs/` 根只放 `docs/README.md`
   索引，禁止平铺；每个新文档补一行索引，被取代的旧文档移到 `docs/archive/`（新增：agent 默认会把文档堆在 docs/ 根）。
-省 token：续跑提示带【省 token 规则】（不反复读大截图/图片、大输出只看尾部、先 grep 再精读、一次性跑全量测试、
-  证据只写文件:行号+命令+输出摘要）；goal audit/report 增加效率指标（每证据/每完成任务 token、上下文峰值、去重记录数）。
+省 token（token ≈ 往返次数 × 每轮上下文，cache_read 占约 96%）：续跑提示与指南带【省 token 规则】——
+  一轮内把互不依赖的查证/编辑批量发出（同一条消息多个工具调用），别一件事一次往返；
+  禁止整文件 dump/整篇 cat（先 grep -n 再 Read 局部或 head/tail）；同一文件别反复整篇读写、改完一次跑全量测试；
+  不反复读大截图/图片，大输出只看尾部；证据只写文件:行号+命令+输出摘要；goal audit/report 增加效率指标
+  （每证据/每完成任务 token、上下文峰值、去重记录数、每往返工具数与每往返上下文）。
 Token 成本控制（三层）：
-  1) 轻量续跑提示：Stop hook 每轮默认用紧凑版（~600 字符，只含阶段/待补标准/validate/预算/上下文/操作指令），
+  1) 轻量续跑提示：Stop hook 每轮默认用紧凑版（≤1000 字符，含阶段/待补标准/validate/预算/上下文/三条省 token 硬规则/操作指令），
      完整指南（自审清单/省 token 规则）只在 SessionStart 首轮与 goal start 输出一次；GOAL_PROMPT=full 回退完整版，
      state.compact_prompt=false 也可回退；
-  2) 上下文自动压缩：Claude 家族启动脚本默认注入 CLAUDE_CODE_AUTO_COMPACT_WINDOW=150000（[limits]
+  2) 上下文自动压缩：Claude 家族启动脚本默认注入 CLAUDE_CODE_AUTO_COMPACT_WINDOW=100000（[limits]
      auto_compact_window 可改，0 关闭，[env] 已显式设置不覆盖）——本机实测未配时上下文涨到 500k、349 轮平均 293k、
      cache_read 1.02 亿；提前压缩把每轮上下文控制在阈值内；
   3) goal start 上下文体检：当前 transcript 上下文超阈值时打印 ⚠ 告警建议先 rotate/新开会话；rotate 被拒
@@ -10237,7 +11510,7 @@ review 新鲜度：goal review 记录工作区改动指纹；review 之后代码
   续跑提示要求完整工作流（调研→方案→实现→编译→测试→自审→交付），不是只做最小一步；
   连续 block 超过 30 轮且 45 分钟无进展会自动暂停（交给人），不会无限烧 token。
 人类接管：`vc attach` 会把该目录 pursuing 的 goal 暂停（history human-attached），最后一个客户端脱离后自动恢复 pursuing。
-上下文自愈：continuation prompt 带上下文 tokens/峰值与 transcript 体量（rotate 阈值 150k tokens 或 40 MiB）；`goal rotate` 归档旧 transcript + 写
+上下文自愈：continuation prompt 带上下文 tokens/峰值与 transcript 体量（rotate 阈值 100k tokens 或 40 MiB）；`goal rotate` 归档旧 transcript + 写
   .vibe-anchor/goal/sessions/<session_id>/handoff.md（目标/当前任务/验收标准/证据/下一步），再用干净上下文重建会话（不带 --continue），
   新会话 SessionStart/Stop hook 首段要求先读 handoff.md。rotate 只作用于目标会话（多会话同目录时必须 --session-id/--session）。
 API 重试：`status.rs` 识别 503/retrying/attempt 为 retrying（只扫底部活跃区，paused 不算）；
@@ -10250,6 +11523,7 @@ API 重试：`status.rs` 识别 503/retrying/attempt 为 retrying（只扫底部
 停滞感知：continuation prompt 显示距上次进展轮数，≥5 轮加【停滞警告】、≥15 轮加【严重停滞】；剩余 turns≤3 提示收尾。
 交付报告：goal 达成自动写 .vibe-anchor/goal/sessions/<session_id>/report.md；`goal report [--print]` 随时生成/打印。
 最终汇报：goal 达成时 `finish`/`achieve` 与 Stop hook 会打印「给用户的最终汇报」模板（`render_delivery_summary`：一句话结论 → 关键结果 → 验证方式 → 遗留风险/下一步）；给用户的最终回复必须按这四段顺序用完整中文句子写，先给一句话结论再展开，禁止零碎要点堆砌、术语堆砌和长路径清单。
+交付链接：模板末尾的「### 交付链接」段规定——给用户的每个链接/文件位置都必须是能直接点开的绝对 URL 或绝对路径，禁止只写相对路径（如仓库内相对路径）；仓库文件按 origin remote 推导成 `https://github.com/<org>/<repo>/blob/<branch>/<path>`，本机服务给 `http://<IP>:<端口>`，本机文件给 `/home/...` 全路径，交付前用 `gh api repos/<org>/<repo>/contents/<path>` 核对（`web_root_from_remote`/`repo_absolute_url`/`delivery_links_section` 实现）。
 "#
 }
 
@@ -10379,7 +11653,7 @@ pub fn run(dir: &Path, args: &[String]) -> Result<i32, String> {
     let resolved_storage;
     let dir: &Path = match sub {
         "hook" | "session-start" | "watchdog" | "human-detach" | "human-attach" | "kickoff"
-        | "install" | "uninstall" | "help" | "--help" | "-h" => dir,
+        | "install" | "uninstall" | "help" | "--help" | "-h" | "logs" => dir,
         _ => {
             resolved_storage = resolve_project_dir(dir);
             if resolved_storage != dir {
@@ -10420,12 +11694,65 @@ pub fn run(dir: &Path, args: &[String]) -> Result<i32, String> {
     );
     if sub == "clear" {
         // clear 自己在目标会话目录存在时才加锁，避免给不存在的会话创建空目录/锁文件
-        return run_locked(dir, sub, rest);
+        return log_cmd_and_run(dir, sub, args, rest, || run_locked(dir, sub, rest));
     }
     if mutating {
-        return with_project_lock(dir, || run_locked(dir, sub, rest));
+        return log_cmd_and_run(dir, sub, args, rest, || {
+            with_project_lock(dir, || run_locked(dir, sub, rest))
+        });
     }
-    run_locked(dir, sub, rest)
+    log_cmd_and_run(dir, sub, args, rest, || run_locked(dir, sub, rest))
+}
+
+/// 记录每次子命令调用的 cmd 事件后执行：含 outcome（ok/err）、duration_ms、dir、goal_id、
+/// session_id；argv 已在 events::sanitize_argv 脱敏（token/secret/password/api-key 等值为 ***）。
+fn log_cmd_and_run(
+    dir: &Path,
+    sub: &str,
+    args: &[String],
+    rest: &[String],
+    f: impl FnOnce() -> Result<i32, String>,
+) -> Result<i32, String> {
+    let started = std::time::Instant::now();
+    let res = f();
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let sid = current_session_id();
+    // goal_id：从当前会话目录 state 读（读不到留空；不创建目录/不加锁）
+    let goal_id = load_state_for(dir, &sid)
+        .map(|s| s.goal_id)
+        .unwrap_or_default();
+    let outcome = match &res {
+        Ok(0) => "ok",
+        Ok(_) => "ok",
+        Err(_) => "err",
+    };
+    let argv = crate::events::sanitize_argv(args).join(" ");
+    let mut extra = serde_json::json!({
+        "cmd": sub,
+        "outcome": outcome,
+        "duration_ms": duration_ms,
+        "dir": dir.to_string_lossy(),
+        "goal_id": goal_id,
+        "session_id": sid,
+        "argv_sanitized": argv,
+    });
+    if let Err(e) = &res
+        && let Some(o) = extra.as_object_mut()
+    {
+        o.insert("error".into(), serde_json::json!(e));
+    }
+    if let Ok(code) = &res
+        && let Some(o) = extra.as_object_mut()
+    {
+        o.insert("exit_code".into(), serde_json::json!(code));
+    }
+    let detail = match &res {
+        Ok(_) => format!("{sub} 完成（{duration_ms}ms）"),
+        Err(e) => format!("{sub} 失败：{e}"),
+    };
+    crate::goallog::log("cmd", &detail, extra);
+    let _ = rest;
+    res
 }
 
 fn run_locked(dir: &Path, sub: &str, rest: &[String]) -> Result<i32, String> {
@@ -10485,6 +11812,7 @@ fn run_locked(dir: &Path, sub: &str, rest: &[String]) -> Result<i32, String> {
         "verify" | "check" => cmd_verify(dir, rest),
         "audit" | "stats" => cmd_audit(dir, rest),
         "insights" => cmd_insights(dir, rest),
+        "logs" => cmd_logs(dir, rest),
         "extend" => cmd_extend(dir, rest),
         "abandon" => cmd_abandon(dir, rest),
         "clear" => cmd_clear(dir),
@@ -11808,6 +13136,12 @@ mod tests {
         let d = tally_new_tokens_ex(&f, &mut off, &mut last);
         assert_eq!(d.tokens, 135 + 205 + 7, "m1 只计一次 + m2 + 无 id 记录");
         assert_eq!(d.deduped, 2, "m1 的两条重复记录应被去重");
+        // 往返数：去重后计入的 message 数 = m1 + m2 + 无 id 旧记录 各 1 次
+        assert_eq!(d.model_calls, 3, "去重后的往返数");
+        // 上下文累计 = 各往返上下文之和（m1 130 + m2 203 + 无 id 7）
+        assert_eq!(d.context_sum, 130 + 203 + 7);
+        // 工具调用数：这些记录都没有 content 块 → 0
+        assert_eq!(d.tool_calls, 0);
         assert_eq!(last, "m2");
         // 上下文：最后一条带 usage 的记录（无 id 那条 input=7）→ 7；但如果最后一条没有上下文则保留上一条
         assert_eq!(d.context_tokens, 7);
@@ -11840,14 +13174,204 @@ mod tests {
         let d2 = tally_new_tokens_ex(&f, &mut off, &mut last);
         assert_eq!(d2.tokens, 0, "跨增量读取同 message.id 不应重复计");
         assert_eq!(d2.deduped, 1);
+        assert_eq!(d2.model_calls, 0, "被去重的记录不是新往返");
         assert_eq!(d2.context_tokens, 0, "没有新消息时上下文不更新");
         // 再写 m2：正常计，上下文更新为该次请求的 input+cache_read
         std::fs::write(&f, format!("{m1}{m1}{m2}")).unwrap();
         let d3 = tally_new_tokens_ex(&f, &mut off, &mut last);
         assert_eq!(d3.tokens, 301);
         assert_eq!(d3.context_tokens, 301);
+        assert_eq!(d3.model_calls, 1, "m2 是一次新往返");
+        assert_eq!(d3.context_sum, 301);
         assert_eq!(last, "m2");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 一条带 content 块的 assistant 记录（用于工具调用计数与往返归因）。
+    fn assistant_line(id: &str, blocks: &str) -> String {
+        format!(
+            "{{\"type\":\"assistant\",\"message\":{{\"id\":\"{id}\",\"content\":[{blocks}],\"usage\":{{\"input_tokens\":10,\"cache_read_input_tokens\":90}}}}}}\n"
+        )
+    }
+
+    #[test]
+    fn tally_counts_tool_use_blocks_per_message() {
+        let dir = std::env::temp_dir().join(format!("va-goal-tally-tools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let f = dir.join("t.jsonl");
+        // m1：一条消息里批量 3 个工具调用（thinking + 2 tool_use + text）
+        // 同 message 后续内容块记录（同 id）里的 tool_use 不重复计
+        // m3：文本消息，没有工具调用
+        let content = concat!(
+            "{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"content\":[{\"type\":\"thinking\"},{\"type\":\"tool_use\",\"name\":\"Bash\"},{\"type\":\"tool_use\",\"name\":\"Read\"},{\"type\":\"text\"}],\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":90}}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"content\":[{\"type\":\"tool_use\",\"name\":\"Grep\"}],\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":90}}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"id\":\"m3\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}],\"usage\":{\"input_tokens\":5,\"cache_read_input_tokens\":0}}}\n",
+        );
+        std::fs::write(&f, content).unwrap();
+        let mut off = 0u64;
+        let mut last = String::new();
+        let d = tally_new_tokens_ex(&f, &mut off, &mut last);
+        assert_eq!(d.model_calls, 2, "m1 + m3 两次往返；重复块记录被去重");
+        assert_eq!(d.deduped, 1);
+        assert_eq!(d.tool_calls, 2, "只计 m1 首条记录里的 2 个 tool_use");
+        assert_eq!(d.context_sum, 100 + 5);
+        // content 为字符串或缺失 → 0
+        assert_eq!(count_tool_use_blocks(None), 0);
+        assert_eq!(
+            count_tool_use_blocks(Some(&serde_json::json!("plain text"))),
+            0
+        );
+        assert_eq!(
+            count_tool_use_blocks(Some(&serde_json::json!([
+                {"type": "tool_use"}, {"type": "text"}
+            ]))),
+            1
+        );
+        // 混合输入：assistant_line 辅助构造也应可解析
+        let f2 = dir.join("t2.jsonl");
+        std::fs::write(&f2, assistant_line("x", "{\"type\":\"tool_use\"}")).unwrap();
+        let mut off2 = 0u64;
+        let mut last2 = String::new();
+        let d2 = tally_new_tokens_ex(&f2, &mut off2, &mut last2);
+        assert_eq!((d2.model_calls, d2.tool_calls, d2.context_sum), (1, 1, 100));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tally_is_attributed_to_the_active_task_only() {
+        let mut st = state_with(task_with_criteria(1, 1));
+        let d = TallyDelta {
+            model_calls: 3,
+            tool_calls: 2,
+            context_sum: 90_000,
+            tokens: 300,
+            ..Default::default()
+        };
+        attribute_tally_to_active_task(&mut st, &d);
+        assert_eq!(st.tasks[0].model_calls, 3);
+        assert_eq!(st.tasks[0].tool_calls, 2);
+        assert_eq!(st.tasks[0].context_sum_tokens, 90_000);
+        assert_eq!(avg_context_per_call(&st.tasks[0]), 30_000);
+        // 完成任务并推进到下一个任务后，新增的往返记到新任务，旧任务数字不变
+        let mut st2 = st.clone();
+        st2.tasks[0].status = "achieved".into();
+        st2.tasks.push(Task {
+            id: "T2".into(),
+            title: "t2".into(),
+            status: "active".into(),
+            ..Default::default()
+        });
+        st2.cursor = "T2".into();
+        attribute_tally_to_active_task(&mut st2, &d);
+        assert_eq!(st2.tasks[0].model_calls, 3, "旧任务不再增长");
+        assert_eq!(st2.tasks[1].model_calls, 3, "新任务开始累计");
+        // 空 delta 不写（避免无意义 +0）
+        let before = st2.tasks[1].model_calls;
+        attribute_tally_to_active_task(&mut st2, &TallyDelta::default());
+        assert_eq!(st2.tasks[1].model_calls, before);
+    }
+
+    #[test]
+    fn status_and_audit_render_token_attribution() {
+        let mut st = state_with(task_with_criteria(1, 1));
+        st.tasks[0].model_calls = 20;
+        st.tasks[0].tool_calls = 10;
+        st.tasks[0].context_sum_tokens = 1_800_000;
+        st.budget.tokens_used = 1_900_000;
+        let s = render_status(&st, 300);
+        assert!(
+            s.contains("往返：本 goal 共 20 次模型往返；工具调用 10 次；每往返工具 0.50 个；每往返平均上下文 90000 tokens"),
+            "{s}"
+        );
+        assert!(
+            s.contains("当前任务 T1：往返 20 次；工具调用 10 次；每往返平均上下文 90000 tokens"),
+            "{s}"
+        );
+        let a = build_audit(&st, 300);
+        assert_eq!(a.model_calls_total, 20);
+        assert_eq!(a.tool_calls_total, 10);
+        assert_eq!(a.avg_context_per_call, 90_000);
+        assert!((a.tools_per_call - 0.5).abs() < 1e-9);
+        let r = render_audit(&a);
+        assert!(r.contains("token 归因：模型往返 20 次；工具调用 10 次；每往返工具 0.50 个；每往返平均上下文 90000 tokens"), "{r}");
+        assert!(
+            r.contains("往返 20 次；工具调用 10 次；每往返工具 0.50 个"),
+            "{r}"
+        );
+        assert!(r.contains("把互不依赖的查证/编辑合并到同一轮"), "{r}");
+        // 没有往返记录（旧 state）时不输出归因行，避免噪音
+        let mut old = state_with(task_with_criteria(1, 1));
+        old.tasks[0].model_calls = 0;
+        let s2 = render_status(&old, 300);
+        assert!(!s2.contains("往返：本 goal"), "{s2}");
+        let a2 = build_audit(&old, 300);
+        assert_eq!(a2.avg_context_per_call, 0);
+        assert_eq!(a2.tools_per_call, 0.0);
+    }
+
+    #[test]
+    fn insights_aggregate_call_attribution_and_suggest() {
+        let dir = PathBuf::from("/tmp/goal-heavy");
+        let mk = |calls: u64, tools: u64, ctx_sum: u64| {
+            let mut st = state_with(task_with_criteria(1, 1));
+            st.tasks[0].model_calls = calls;
+            st.tasks[0].tool_calls = tools;
+            st.tasks[0].context_sum_tokens = ctx_sum;
+            st
+        };
+        let heavy = mk(10, 10, 10 * 200_000);
+        let light = mk(10, 30, 10 * 40_000);
+        let ins = build_insights(
+            &[
+                (dir.clone(), heavy),
+                (PathBuf::from("/tmp/goal-light"), light),
+            ],
+            &[],
+            300,
+            5,
+        );
+        assert_eq!(ins.model_calls_total, 20);
+        assert_eq!(ins.tool_calls_total, 40);
+        assert!((ins.tools_per_call - 2.0).abs() < 1e-9);
+        // 加权平均：(200k*10 + 40k*10) / 20 = 120k
+        assert_eq!(ins.avg_context_per_call, 120_000);
+        assert_eq!(ins.context_heavy_top[0].name, "goal-heavy");
+        assert_eq!(ins.context_heavy_top[0].avg_context_per_call, 200_000);
+        let r = render_insights(&ins);
+        assert!(r.contains("token 归因：模型往返 20 次；工具调用 40 次；每往返工具 2.00 个；每往返平均上下文 120000 tokens"), "{r}");
+        assert!(
+            r.contains("每往返上下文最重") && r.contains("goal-heavy"),
+            "{r}"
+        );
+        assert!(
+            !r.contains("2. 上下文最重："),
+            "200k 未超全机均值 120k 的 2 倍，不应触发最重建议: {r}"
+        );
+        // 最重的 goal 上下文达到全机均值 2 倍才提示：heavy 1 次 × 900k，其余 19 次 × 50k
+        // → 全机均值 92.5k，900k ≥ 185k 触发
+        let mut st = state_with(task_with_criteria(1, 1));
+        st.tasks[0].model_calls = 1;
+        st.tasks[0].tool_calls = 1;
+        st.tasks[0].context_sum_tokens = 900_000;
+        let st2 = mk(19, 19, 19 * 50_000);
+        let ins2 = build_insights(
+            &[(dir.clone(), st), (PathBuf::from("/tmp/goal-b"), st2)],
+            &[],
+            300,
+            5,
+        );
+        assert_eq!(ins2.avg_context_per_call, 92_500);
+        let r2 = render_insights(&ins2);
+        assert!(r2.contains("每往返工具 1.00 个"), "{r2}");
+        assert!(r2.contains("上下文最重：goal-heavy"), "{r2}");
+        // 往返数不足 1.5/轮时给出「合并到同一轮」建议
+        let mut slow = state_with(task_with_criteria(1, 1));
+        slow.tasks[0].model_calls = 10;
+        slow.tasks[0].tool_calls = 10; // 每往返 1.0 个
+        let ins3 = build_insights(&[(dir, slow)], &[], 300, 5);
+        let r3 = render_insights(&ins3);
+        assert!(r3.contains("把互不依赖的查证/编辑合并到同一轮"), "{r3}");
     }
 
     #[test]
@@ -11901,9 +13425,9 @@ mod tests {
         assert!(p.contains("[c1] 10 条，最近："), "{p}");
         assert!(p.contains("[c2] 10 条，最近："), "{p}");
         assert!(p.contains('…'), "摘要应有省略号");
-        // 超长证据不再让提示爆炸（固定部分 <2500 字符）
+        // 超长证据不再让提示爆炸（完整版固定部分 ≤2900 字符；且每会话只注入一次，逐轮走 ≤1000 的紧凑版）
         let n = p.chars().count();
-        assert!(n < 2500, "提示过长：{n} 字符");
+        assert!(n <= 2900, "提示过长：{n} 字符");
         // 关键信息（哪条未完成、validate 状态）不丢
         let mut st2 = st.clone();
         st2.tasks[0].evidence.clear();
@@ -11988,16 +13512,16 @@ mod tests {
         std::fs::write(&f, "").unwrap();
         assert_eq!(current_context_from_transcript(&f), None);
         // start_context_warning：超阈值给 ⚠ 与建议；未超给当前值；None 空串
-        let warn = start_context_warning(Some(500_000), 150_000);
+        let warn = start_context_warning(Some(500_000), 100_000);
         assert!(warn.contains("⚠ 上下文体检"), "{warn}");
         assert!(warn.contains("500000 tokens"), "{warn}");
         assert!(warn.contains("vibe-goal rotate"), "{warn}");
-        let ok = start_context_warning(Some(12_000), 150_000);
+        let ok = start_context_warning(Some(12_000), 100_000);
         assert!(
             ok.contains("上下文体检") && ok.contains("12000 tokens") && !ok.contains("⚠"),
             "{ok}"
         );
-        assert_eq!(start_context_warning(None, 150_000), "");
+        assert_eq!(start_context_warning(None, 100_000), "");
         // rotate 被拒文案：明确不要重试
         let err = "会话 va-x-1 有客户端连接或处于人工接管（attached=1 mode=hold），拒绝 rotate。被拒不要重试（每次重试都白烧一轮上下文）：先继续当前任务，等分离/交还自动后再 rotate。";
         assert!(err.contains("不要重试"), "{err}");
@@ -12299,7 +13823,7 @@ mod tests {
         assert!(prompt_is_compact(false, None) == false);
         assert!(prompt_is_compact(true, Some("FULL")) == false);
         assert!(prompt_is_compact(true, Some("weird")));
-        // 紧凑版：<900 字符；保留阶段/任务/待补标准/validate/预算/上下文/操作指令
+        // 紧凑版：≤1000 字符（含三条省 token 硬规则与交付链接规则）；保留阶段/任务/待补标准/validate/预算/上下文/操作指令
         let mut st = state_with(task_with_phases(&["research", "implement", "review"]));
         st.tasks[0].validate = "cargo test".into();
         st.tasks[0].evidence.push(Evidence {
@@ -12313,7 +13837,7 @@ mod tests {
         st.context_peak_tokens = 5000;
         let p = compact_prompt(&st, 1000);
         let n = p.chars().count();
-        assert!(n < 900, "紧凑提示过长：{n} 字符\n{p}");
+        assert!(n <= 1000, "紧凑提示过长：{n} 字符\n{p}");
         for needle in [
             "【vibe-goal 续跑】",
             "阶段 1/3：research",
@@ -12329,12 +13853,19 @@ mod tests {
         ] {
             assert!(p.contains(needle), "紧凑提示缺少 `{needle}`：\n{p}");
         }
-        // 文档落盘约定：紧凑版也给，但不膨胀（仍 <900）
-        for needle in ["docs/<类别>/", "docs/README.md"] {
-            assert!(p.contains(needle), "紧凑提示缺少文档约定 `{needle}`：\n{p}");
+        // 文档落盘约定 + 省 token 硬规则：紧凑版也给，但不膨胀（≤1000）
+        for needle in [
+            "docs/<类别>/",
+            "docs/README.md",
+            "一轮内把互不依赖的查证/编辑批量发出",
+            "禁止整文件 dump",
+            "绝对 URL",
+            "禁止只写相对路径",
+        ] {
+            assert!(p.contains(needle), "紧凑提示缺少 `{needle}`：\n{p}");
         }
         assert!(
-            p.chars().count() < 900,
+            p.chars().count() <= 1000,
             "加了文档约定后紧凑提示过长：{}",
             p.chars().count()
         );
@@ -12476,7 +14007,7 @@ mod tests {
 
     #[test]
     fn rotate_threshold_env_override_and_watchdog_condition() {
-        // 纯解析：缺省/非法 → 默认 150k；<=0 关闭；正数生效
+        // 纯解析：缺省/非法 → 默认 100k；<=0 关闭；正数生效
         assert_eq!(parse_rotate_context_threshold(None), ROTATE_CONTEXT_TOKENS);
         assert_eq!(
             parse_rotate_context_threshold(Some("")),
@@ -12502,9 +14033,9 @@ mod tests {
             rotate_needed(34 * 1024 * 1024, 324_266),
             "上轮 goal 的 324k 上下文应触发 rotate"
         );
-        // 150k 阈值边界
-        assert!(!rotate_needed(0, 149_999));
-        assert!(rotate_needed(0, 150_000));
+        // 100k 阈值边界
+        assert!(!rotate_needed(0, 99_999));
+        assert!(rotate_needed(0, 100_000));
     }
 
     #[test]
@@ -12791,6 +14322,41 @@ mod tests {
             "help 应说明文档落盘约定"
         );
         assert!(h.contains("【省 token 规则】"), "help 应说明省 token 规则");
+        // 口径统一：help / SLASH_COMMAND / 两版续跑提示用同一措辞讲批量往返与禁整文件 dump
+        for needle in [
+            "token ≈ 往返次数 × 每轮上下文",
+            "互不依赖的查证/编辑批量发出",
+            "禁止整文件 dump",
+            "改完一次跑全量测试",
+        ] {
+            assert!(
+                h.contains(needle),
+                "help 缺少省 token 规则 `{needle}`：\n{h}"
+            );
+            assert!(
+                SLASH_COMMAND.contains(needle),
+                "斜线命令缺少省 token 规则 `{needle}`"
+            );
+            assert!(
+                p.contains(needle),
+                "完整续跑提示缺少省 token 规则 `{needle}`：\n{p}"
+            );
+            assert!(
+                TOKEN_RULES_SHORT.contains(needle),
+                "紧凑规则常量缺少 `{needle}`"
+            );
+        }
+        // 交付链接规则：help / SLASH_COMMAND / 完整提示 / 紧凑常量（LINK_RULE_SHORT）四处同一要求
+        for needle in ["绝对 URL", "禁止只写相对路径"] {
+            for (what, hay) in [
+                ("help", h),
+                ("斜线命令", SLASH_COMMAND),
+                ("完整续跑提示", p.as_str()),
+                ("交付链接常量", LINK_RULE_SHORT),
+            ] {
+                assert!(hay.contains(needle), "{what} 缺少交付链接规则 `{needle}`");
+            }
+        }
         // audit/report 效率指标字段齐全
         let mut st2 = state_with(task_with_criteria(2, 2));
         st2.budget.tokens_used = 400;
@@ -16016,6 +17582,75 @@ mod tests {
     }
 
     #[test]
+    fn delivery_links_derive_absolute_urls_from_remote() {
+        // 各种 git remote 写法都规整成 https 根
+        for (raw, want) in [
+            (
+                "https://github.com/vibe-coding-labs/vibe-goal.git",
+                "https://github.com/vibe-coding-labs/vibe-goal",
+            ),
+            (
+                "https://github.com/vibe-coding-labs/vibe-goal",
+                "https://github.com/vibe-coding-labs/vibe-goal",
+            ),
+            (
+                "git@github.com:vibe-coding-labs/vibe-goal.git",
+                "https://github.com/vibe-coding-labs/vibe-goal",
+            ),
+            (
+                "ssh://git@github.com/vibe-coding-labs/vibe-goal.git",
+                "https://github.com/vibe-coding-labs/vibe-goal",
+            ),
+            (
+                "git@gitlab.example.com:team/app.git",
+                "https://gitlab.example.com/team/app",
+            ),
+        ] {
+            assert_eq!(
+                web_root_from_remote(raw).as_deref(),
+                Some(want),
+                "remote `{raw}` 应规整为 {want}"
+            );
+        }
+        // 识别不了的不硬凑链接（宁可退回通用占位）
+        for raw in [
+            "",
+            "  ",
+            "/local/path/to/repo",
+            "file:///x",
+            "git@host:norepo",
+        ] {
+            assert!(web_root_from_remote(raw).is_none(), "不应规整 `{raw}`");
+        }
+        // 本仓库里推出来的绝对链接形如 https://<host>/<org>/<repo>/blob/<branch>/<path>
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        if let Some(url) = repo_absolute_url(dir, "docs/README.md") {
+            assert!(url.starts_with("https://"), "{url}");
+            assert!(url.contains("/blob/"), "{url}");
+            assert!(url.ends_with("/docs/README.md"), "{url}");
+            assert!(!url.contains("<path>"), "{url}");
+        }
+        // 交付链接要求段：四种交付形态都给可点开写法，并禁止相对路径
+        let sec = delivery_links_section();
+        assert!(sec.starts_with("### 交付链接"), "{sec}");
+        for needle in [
+            "绝对 URL",
+            "绝对路径",
+            "禁止只写相对路径",
+            "/blob/",
+            "http://<本机IP>:<端口>",
+            "/home/<用户>/",
+            "gh api",
+        ] {
+            assert!(sec.contains(needle), "交付链接段缺 `{needle}`：{sec}");
+        }
+        // 文档归位段也把「相对路径不算交付」写清楚
+        let dl = docs_placement_lines(true, "docs/guides/2027-01-02-token.md");
+        assert!(dl.contains("绝对 URL"), "{dl}");
+        assert!(dl.contains("不算交付"), "{dl}");
+    }
+
+    #[test]
     fn delivery_summary_is_conclusion_first_and_human() {
         // 达成：四段齐全、一句话结论先回答结果怎样、关键结果用完整句子、验证方式说清靠什么证明
         let mut st = state_with(task_with_criteria(2, 2));
@@ -16048,6 +17683,22 @@ mod tests {
             .find("### 遗留风险 / 下一步")
             .expect("缺少遗留风险/下一步段");
         assert!(i1 < i2 && i2 < i3 && i3 < i4, "四段顺序不对：{s}");
+        // 第五段「交付链接」：要求给用户的链接一律绝对 URL/绝对路径，禁止只给相对路径
+        let i5 = s.find("### 交付链接").expect("缺少交付链接段");
+        assert!(i4 < i5, "交付链接段应在遗留风险之后：{s}");
+        let links = &s[i5..];
+        for needle in [
+            "绝对 URL",
+            "绝对路径",
+            "禁止只写相对路径",
+            "https://github.com/",
+            "/blob/",
+            "http://<本机IP>:<端口>",
+            "/home/<用户>/",
+            "gh api",
+        ] {
+            assert!(links.contains(needle), "交付链接段缺 `{needle}`：{links}");
+        }
         // 一句话结论：完整句子、先直接说结果怎样/能不能交付
         let concl = &s[i1..i2];
         let first = concl

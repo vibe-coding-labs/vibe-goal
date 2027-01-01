@@ -18,13 +18,24 @@
 //! dead_ttl_secs = 3600       # 已退出会话保留秒数（0=不按时间清理）
 //! idle_ttl_secs = 0          # 空闲且 detached 会话保留秒数（0=不清理）
 //! memory_mb = 0              # 托管 claude 进程 RSS 总和上限 MB（0=不限）
-//! auto_compact_window = 150000 # Claude 家族注入 CLAUDE_CODE_AUTO_COMPACT_WINDOW（0=关闭）
+//! auto_compact_window = 100000 # Claude 家族注入 CLAUDE_CODE_AUTO_COMPACT_WINDOW（0=关闭）
 //!
 //! [launchers]
 //! # 名字 = PATH 上的命令，或绝对路径
 //! cc-opencode = "cc-opencode"
 //! cc-agent = "cc-agent"
 //! cc-code = "cc-code"
+//!
+//! [logging]
+//! goal_log_mb = 10           # goal.log 单文件轮转阈值（MiB，超过即滚动为 goal.log.1..N）
+//! goal_log_keep = 3          # goal.log 保留历史分片份数（超出删最旧）
+//! events_log_mb = 10         # events.log（与 vibe-anchor 共享）轮转阈值（MiB）
+//! events_log_keep = 3        # events.log 保留历史分片份数
+//! watchdog_log_mb = 10       # goal-watchdog.log 轮转阈值（MiB）
+//! watchdog_log_keep = 3      # goal-watchdog.log 保留历史分片份数
+//! archive_keep = 3           # 每个会话 archive/ 保留最新归档份数（至少保留最新 1 份）
+//! archive_max_mb = 256       # 每个会话 archive/ 总大小上限（MiB，至少保留最新 1 份）
+//! max_total_mb = 80          # goal.log + goal-watchdog.log（含分片）总占用上限（MiB），超限从最旧分片删
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -41,6 +52,68 @@ pub struct Config {
     pub env: HashMap<String, String>,
     /// 会话数量与内存管控（[limits] 表）
     pub limits: Limits,
+    /// 日志轮转与磁盘占用上限（[logging] 表）
+    pub logging: Logging,
+}
+
+/// 日志轮转与磁盘占用上限。默认值保持历史行为兼容：
+/// events.log 10 MiB × 3 份、新增 goal.log 10 MiB × 3 份、watchdog 日志 10 MiB × 3 份、
+/// 每会话归档保留 3 份且 ≤256 MiB、goal 自有日志总上限 80 MiB（= 2 × 10 × 4）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Logging {
+    /// goal.log 单文件轮转阈值（MiB）；0 = 不按大小轮转
+    pub goal_log_mb: u64,
+    /// goal.log 保留历史分片份数（.1..N）；0 = 轮转时直接丢弃旧内容
+    pub goal_log_keep: u32,
+    /// events.log（与 vibe-anchor 共享）轮转阈值（MiB）；0 = 不按大小轮转
+    pub events_log_mb: u64,
+    /// events.log 保留历史分片份数
+    pub events_log_keep: u32,
+    /// goal-watchdog.log 轮转阈值（MiB）；0 = 不按大小轮转
+    pub watchdog_log_mb: u64,
+    /// goal-watchdog.log 保留历史分片份数
+    pub watchdog_log_keep: u32,
+    /// 每会话 archive/ 保留最新归档份数（0 = 不按份数清理；至少保留最新 1 份）
+    pub archive_keep: usize,
+    /// 每会话 archive/ 总大小上限（MiB）；0 = 不按大小清理；至少保留最新 1 份
+    pub archive_max_mb: u64,
+    /// goal.log + goal-watchdog.log（含分片）总占用上限（MiB）；0 = 不限制
+    pub max_total_mb: u64,
+}
+
+impl Default for Logging {
+    fn default() -> Self {
+        Logging {
+            goal_log_mb: 10,
+            goal_log_keep: 3,
+            events_log_mb: 10,
+            events_log_keep: 3,
+            watchdog_log_mb: 10,
+            watchdog_log_keep: 3,
+            archive_keep: 3,
+            archive_max_mb: 256,
+            max_total_mb: 80,
+        }
+    }
+}
+
+impl Logging {
+    pub fn goal_max_bytes(&self) -> u64 {
+        self.goal_log_mb.saturating_mul(1024 * 1024)
+    }
+    pub fn events_max_bytes(&self) -> u64 {
+        self.events_log_mb.saturating_mul(1024 * 1024)
+    }
+    pub fn watchdog_max_bytes(&self) -> u64 {
+        self.watchdog_log_mb.saturating_mul(1024 * 1024)
+    }
+    pub fn archive_max_bytes(&self) -> u64 {
+        self.archive_max_mb.saturating_mul(1024 * 1024)
+    }
+    pub fn max_total_bytes(&self) -> u64 {
+        self.max_total_mb.saturating_mul(1024 * 1024)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,7 +129,7 @@ pub struct Limits {
     pub idle_ttl_secs: i64,
     /// 所有托管 claude 进程 RSS 总和上限 MB（0 = 不限）；超过时 prune 清理最老的 idle 会话
     pub max_memory_mb: u64,
-    /// 为 Claude 家族启动器注入 `CLAUDE_CODE_AUTO_COMPACT_WINDOW`（默认 150000）：
+    /// 为 Claude 家族启动器注入 `CLAUDE_CODE_AUTO_COMPACT_WINDOW`（默认 100000）：
     /// 让 Claude Code 在上下文接近该 token 数时自动 compact，避免上下文一路涨到 300k~500k
     /// 导致每轮 cache_read 成本失控（本机实测 349 轮平均上下文 293k、cache_read 1.02 亿 tokens）。
     /// 0 = 关闭（不注入）；[env] 已显式设置该变量时不覆盖。
@@ -71,7 +144,7 @@ impl Default for Limits {
             dead_ttl_secs: 3600,
             idle_ttl_secs: 0,
             max_memory_mb: 0,
-            auto_compact_window: 150_000,
+            auto_compact_window: 100_000,
         }
     }
 }
@@ -113,6 +186,7 @@ impl Default for Config {
             launchers: BTreeMap::new(),
             env: HashMap::new(),
             limits: Limits::default(),
+            logging: Logging::default(),
         }
     }
 }
@@ -144,7 +218,6 @@ pub fn config_path() -> PathBuf {
 impl Config {
     pub fn load() -> Result<Self, String> {
         let path = config_path();
-        let _ = path;
         match std::fs::read_to_string(&path) {
             Ok(text) => {
                 // 空文件 / 全注释也算合法
@@ -319,5 +392,50 @@ mod tests {
         let l = cfg.resolve_launcher("@fast").unwrap();
         assert_eq!(l.command, "cc-opencode");
         assert_eq!(l.name, "fast");
+    }
+
+    #[test]
+    fn logging_defaults_and_partial_override_compatible() {
+        // 默认值：goal.log 10MiB×3、events.log 10MiB×3、watchdog 10MiB×3、
+        // archive 3 份/256MiB、max_total_mb 80
+        let lg = Logging::default();
+        assert_eq!(lg.goal_log_mb, 10);
+        assert_eq!(lg.goal_log_keep, 3);
+        assert_eq!(lg.events_log_mb, 10);
+        assert_eq!(lg.events_log_keep, 3);
+        assert_eq!(lg.watchdog_log_mb, 10);
+        assert_eq!(lg.watchdog_log_keep, 3);
+        assert_eq!(lg.archive_keep, 3);
+        assert_eq!(lg.archive_max_mb, 256);
+        assert_eq!(lg.max_total_mb, 80);
+        assert_eq!(lg.goal_max_bytes(), 10 * 1024 * 1024);
+        assert_eq!(lg.events_max_bytes(), 10 * 1024 * 1024);
+        assert_eq!(lg.watchdog_max_bytes(), 10 * 1024 * 1024);
+        assert_eq!(lg.archive_max_bytes(), 256 * 1024 * 1024);
+        assert_eq!(lg.max_total_bytes(), 80 * 1024 * 1024);
+        // 0 表示关闭该限制
+        let off = Logging {
+            goal_log_mb: 0,
+            max_total_mb: 0,
+            ..Logging::default()
+        };
+        assert_eq!(off.goal_max_bytes(), 0);
+        assert_eq!(off.max_total_bytes(), 0);
+        // 旧配置（完全没有 [logging] 段）仍能解析并拿到默认值
+        let old: Config = toml::from_str("[default]\nlauncher = \"codex\"\n").unwrap();
+        assert_eq!(old.logging.goal_log_mb, 10);
+        assert_eq!(old.logging.archive_keep, 3);
+        assert_eq!(old.logging.max_total_mb, 80);
+        // 只写部分 [logging] 字段：其余字段回落默认
+        let part: Config =
+            toml::from_str("[logging]\ngoal_log_mb = 2\narchive_keep = 5\n").unwrap();
+        assert_eq!(part.logging.goal_log_mb, 2);
+        assert_eq!(part.logging.goal_log_keep, 3);
+        assert_eq!(part.logging.archive_keep, 5);
+        assert_eq!(part.logging.archive_max_mb, 256);
+        assert_eq!(part.logging.max_total_mb, 80);
+        // 未知字段不报错（向前兼容）
+        let unk: Config = toml::from_str("[logging]\ngoal_log_mb = 4\nfuture_field = 1\n").unwrap();
+        assert_eq!(unk.logging.goal_log_mb, 4);
     }
 }

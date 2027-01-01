@@ -147,13 +147,13 @@ vibe-goal finish
 ## 省 token（四层控制）
 
 1. **轻量续跑提示** —— Stop hook 默认用紧凑版（约 600 字符）；完整指南只在 SessionStart 与 `goal start` 输出一次。`GOAL_PROMPT=full` 或 `state.compact_prompt=false` 回退。
-2. **上下文自动压缩** —— vibe-anchor 启动的会话会导出 `CLAUDE_CODE_AUTO_COMPACT_WINDOW`（`[limits] auto_compact_window`，默认 150000）。
+2. **上下文自动压缩** —— vibe-anchor 启动的会话会导出 `CLAUDE_CODE_AUTO_COMPACT_WINDOW`（`[limits] auto_compact_window`，默认 100000）。
 3. **`start` 上下文体检 + rotate 被拒不重试** —— `goal start` 在当前 transcript 上下文超过 rotate 阈值时告警；rotate 被拒（有人连接 / hold）会明确提示不要重试，分离后再 rotate。
 4. **管理命令批量收尾** —— `<evidence criterion="N" note="..."/>` 标签、一条批量 `goal evidence`、`goal phase next --all`、`goal finish`（跑满 validate 连续轮数 → 剩余阶段含 review → 证据门禁 → achieve 推进下一任务）把收尾压成 1~2 次调用。
 
 ## 上下文 rotate 与 handoff
 
-上下文 ≥ 150k tokens（`GOAL_ROTATE_CONTEXT_TOKENS` 可覆盖）或 transcript ≥ 40 MiB 时，续跑提示与 status 会给出【上下文将满】。`goal rotate` 会把旧 transcript 归档到 `.vibe-anchor/goal/sessions/<session_id>/archive/`，写 `.vibe-anchor/goal/sessions/<session_id>/handoff.md`（目标 / 当前任务 / 验收标准 / 证据 / 下一步），清空 transcript 基线，然后用干净上下文重建托管 tmux 会话（`--va-fresh`，不带 `--continue`）。rotate 按 `--session-id`、tmux 会话绑定或调用进程的 `/proc` 会话定位目标；显式 `--session-id` 找不到时直接拒绝，不会回退到其它会话。新会话的 SessionStart/Stop 提示以【先读交接记录】开头并指向 `handoff.md`。有人连接或会话处于 `hold` 模式时拒绝 rotate。
+上下文 ≥ 100k tokens（`GOAL_ROTATE_CONTEXT_TOKENS` 可覆盖）或 transcript ≥ 40 MiB 时，续跑提示与 status 会给出【上下文将满】。`goal rotate` 会把旧 transcript 归档到 `.vibe-anchor/goal/sessions/<session_id>/archive/`，写 `.vibe-anchor/goal/sessions/<session_id>/handoff.md`（目标 / 当前任务 / 验收标准 / 证据 / 下一步），清空 transcript 基线，然后用干净上下文重建托管 tmux 会话（`--va-fresh`，不带 `--continue`）。rotate 按 `--session-id`、tmux 会话绑定或调用进程的 `/proc` 会话定位目标；显式 `--session-id` 找不到时直接拒绝，不会回退到其它会话。新会话的 SessionStart/Stop 提示以【先读交接记录】开头并指向 `handoff.md`。有人连接或会话处于 `hold` 模式时拒绝 rotate。
 
 ## watchdog 兜底
 

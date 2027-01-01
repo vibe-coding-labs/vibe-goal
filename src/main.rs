@@ -6,6 +6,7 @@
 mod config;
 mod events;
 mod goal;
+mod goallog;
 mod launch;
 mod status;
 mod store;

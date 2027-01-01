@@ -360,24 +360,24 @@ mod tests {
 
     #[test]
     fn render_script_injects_auto_compact_window_for_claude_family() {
-        assert_eq!(Config::default().limits.auto_compact_window, 150_000);
-        assert!(should_inject_auto_compact("claude", "claude", 150_000));
+        assert_eq!(Config::default().limits.auto_compact_window, 100_000);
+        assert!(should_inject_auto_compact("claude", "claude", 100_000));
         assert!(should_inject_auto_compact(
             "cc-opendesign-003",
             "cc-opendesign-003",
-            150_000
+            100_000
         ));
         assert!(
-            !should_inject_auto_compact("codex", "codex", 150_000),
+            !should_inject_auto_compact("codex", "codex", 100_000),
             "非 claude 家族不注入"
         );
         assert!(
             !should_inject_auto_compact("cc-x", "cc-x", 0),
             "窗口 0 关闭"
         );
-        assert_eq!(auto_compact_export(150_000, false), Some(150_000));
+        assert_eq!(auto_compact_export(100_000, false), Some(100_000));
         assert_eq!(
-            auto_compact_export(150_000, true),
+            auto_compact_export(100_000, true),
             None,
             "[env] 已显式设置不覆盖"
         );
@@ -393,7 +393,7 @@ mod tests {
         unsafe { std::env::remove_var("CLAUDE_CODE_AUTO_COMPACT_WINDOW") };
         let s_claude = render_script(&cfg, "va-t-1", &d, "claude", "claude", &[]);
         assert!(
-            s_claude.contains("export CLAUDE_CODE_AUTO_COMPACT_WINDOW=150000"),
+            s_claude.contains("export CLAUDE_CODE_AUTO_COMPACT_WINDOW=100000"),
             "{s_claude}"
         );
         let s_cc = render_script(
@@ -405,7 +405,7 @@ mod tests {
             &[],
         );
         assert!(
-            s_cc.contains("export CLAUDE_CODE_AUTO_COMPACT_WINDOW=150000"),
+            s_cc.contains("export CLAUDE_CODE_AUTO_COMPACT_WINDOW=100000"),
             "{s_cc}"
         );
         let s_codex = render_script(&cfg, "va-t-1", &d, "codex", "codex", &[]);
