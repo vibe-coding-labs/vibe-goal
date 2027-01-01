@@ -22,16 +22,16 @@
 顺序固定：`## 结论` → `## 关键结果` → `## 验证` → `## 附录` → `## 文档产物位置`。
 
 - **`## 结论`**：一段完整中文句子，说清目前状态、完成了几个任务、验收是否全部通过、下一步做什么。
-- **`## 关键结果`**：每个任务一句话（`key_result_line`），说明做成了什么、对用户意味着什么、验收情况如何；没完成的任务也照实写原因或状态。
+- **`## 关键结果`**：每个任务一句话（`key_result_line`），格式 `- ✓ **T1 标题**（已完成）：<任务说明>；已通过验收，可以直接交付使用。验收情况：N/N 条验收标准有证据，validate 连续通过 X 轮，完成方式：人工确认完成。`（自动验收时为 `已完成·自动验收` / `自动验收`）；没完成的任务也照实写原因或状态。
 - **`## 验证`**：只放三块，每块只出现一次：
   - `### 预算利用率`：先用一句话给判决定论，再列数字；
   - `### 质量摘要（真实产出）`：证据合格率、重复证据、有效覆盖率、停滞轮数；
   - `### 验收自检`：每个任务一行「通过数/总数（✓ 通过的项；未通过：✗ 项）」，证据偏薄时补一句复核提示。
 - **`## 附录`**：备查明细，保留可复核锚点：
   - `### 任务证据明细（可复核锚点）`：每任务列出说明、validate 命令与连续通过轮数、每条验收标准及其 `[x] #N` 证据；
-  - `### 过程记录（最近 30 条）`：事件时间线，按句换行、限长截断、按指纹去重；
-  - `### 方法论与阶段`：每个任务用的方法论、门控、阶段进度；
-  - `### 运行审计`：预算与运行统计。
+  - `### 过程记录（最近 30 条）`：事件时间线，事件名和 note 用 `event_cn` / `history_note_cn` 翻成中文（阶段用中文名如 `审查 → 验证`/`回顾 → 全部完成`，复盘路径改相对路径，`c1` 写「第 1 条验收标准」，`（auto）` 这类标记去掉），再按句换行、限长截断、按原始 note 指纹去重；
+  - `### 方法论与阶段`：每个任务用的方法论、门控、阶段进度（表格里方法论写法为 `标准流程（standard）`，门控/类型/风险为中文）；
+  - `### 运行审计`：历史事件的中文计数（记录证据、validate 失败、上下文轮换、自动验收、人工确认完成、任务阻塞）与 token/效率统计。
 - **`## 文档产物位置`**：说明哪些是过程性产物（留会话目录），哪些结论该进仓库 `docs/<类别>/`、怎么补 `docs/README.md` 索引。
 
 ### review（审查单）`render_review`
@@ -47,16 +47,25 @@
 
 顺序固定：`## 结论` → `## 预算利用率` → `## 做了什么` → `## 卡在哪` → `## 下次如何避免` → `## 方法论是否有效` → `## 过程统计` → `## 文档产物位置`。
 
-- **`## 结论`**：一段话总述目标状态、完成数、耗时和轮数，以及有没有阻塞或异常。
+- **`## 结论`**：一段话总述目标状态（只有中文「已达成」「推进中」等，不再带 `（achieved）`/`（pursuing）` 英文后缀）、完成数、耗时和轮数，以及有没有阻塞或异常。
 - **`## 预算利用率`**：先用一句话给判断，再列数字。
-- **`## 做了什么`**：每个已完成任务一句结果（`retro_done_line`）。
+- **`## 做了什么`**：每个已完成任务一句结果（`retro_done_line`，自动验收写「自动验收完成」，人工收尾写「人工确认完成」）。
 - **`## 卡在哪` / `## 下次如何避免`**：按问题逐条写成句子，不再混用「事实/推断」标签。
-- **`## 方法论是否有效`**：总体判断用四支固定措辞之一（`methodology_verdict` 逐任务判定，每任务一行 `- T1 用 standard（gate=light）：有效/无效/无明显差异。` 加一句理由）：
+- **`## 方法论是否有效`**：总体判断用四支固定措辞之一（`methodology_verdict` 逐任务判定，每任务一行 `- T1 用标准流程（standard）（标准门控）：有效/无效/无明显差异。` 加一句理由，理由里不再重复方法名）：
   - 全部有效：`总体判断：方法论有效（N 个已指定方法论的任务全部有效）。`
   - 有无效项：`总体判断：该方法论部分无效（N 个任务里…）。`
   - 有效与暂无法判断并存：`总体判断：方法论对已收尾的任务有效，对还没收尾的任务暂时看不出差别（…）。`
   - 全部暂无法判断：`总体判断：方法论目前看不出明显效果，记为「无明显差异」（…）。`
-- **`## 过程统计`**：轮数、工具调用、预算等原始统计。
+- **`## 过程统计`**：按 `event_cn` 翻译后的事件计数（目标达成、自动批准、记录证据、阶段通过、建立计划、复盘、审查……），不暴露原始英文事件名。
+
+### 其他面向人的输出也统一说中文
+
+- **`status`（`render_status`）**：头部 `goal：<id>（已达成）`，任务列表阶段用中文名（`render_phases_line_cn`，如 `阶段：✓调研 → ✓方案 → …`），当前任务写 `当前任务：` 而不是 `cursor:`。
+- **`audit`（`render_audit`）**：`goal audit：<id>（已达成）`、`统计：…；自动验收任务：无；人工确认完成任务：T1、…`、`标准流程（standard）`、`阶段 6/6 证据 3 validate 1/1 人工确认完成`，全中文。
+- **`current`（`render_cursor`）**：`当前任务：`/`说明：`/`方法论：`/`阶段：`/`当前阶段：`/`验收命令：`/`验收标准：`/`预算：轮次 … token 数 … 时长 …`，不再有 `current task:`、`budget: turns` 这类英文。
+- **`retro --print` 预览**：仍写出 `retro.md` 并打印，但不再往 `history` 追加 `retro` 事件、不改 `state`（只有不带 `--print` 才追加），避免多次预览在报告过程记录里刷出一串「复盘（与上文重复，已省略）」。
+- **报告/复盘中的生命周期状态**：只写中文（`已达成`/`推进中`/`已暂停`……），不再带 `（achieved）`/`（pursuing）` 英文后缀；英文枚举值只在 review「现状」段这类中文解释句里保留（如 `任务状态是进行中（active）`，由 `review_conclusion_first_and_fingerprint_still_parses` 断言）。
+- **建议文档路径（`docs_suggested_path`）**：任务标题是纯中文时按 ASCII 过滤后只剩空串，文件名 slug 退化为只用任务 id（`docs/guides/<日期>-t4.md`），不再出现 `t4-t4` 这种重复编号；英文标题仍保留 `t1-document-the-thing` 形态。
 
 ## 给用户的最终汇报模板
 
@@ -89,7 +98,11 @@
 - `format_evidence_lines_truncates_and_wraps`、`dedup_evidence_notes_by_fingerprint`：证据换行、截断与去重；
 - `report_conclusion_first_and_clear_structure`、`report_clear_structure_handles_unfinished_tasks`、`report_evidence_is_bounded_and_deduped`：report 结论先行、未完成任务也能渲染、证据有上限且去重；
 - `review_conclusion_first_and_fingerprint_still_parses`：review 结论置顶且 `- 改动指纹：` 仍能被解析；
-- `retro_conclusion_first_and_evidence_bounded`、`retro_methodology_verdict_covers_invalid_and_neutral`：retro 结论先行与四支总体判断；
-- `delivery_summary_is_conclusion_first_and_human`、`slash_and_help_require_final_delivery_report_style`：最终汇报模板四段顺序与提示词/help 要求。
+- `retro_conclusion_first_and_evidence_bounded`、`retro_methodology_verdict_covers_invalid_and_neutral`：retro 结论先行与四支总体判断，以及方法论理由段不重复方法名；
+- `delivery_summary_is_conclusion_first_and_human`、`slash_and_help_require_final_delivery_report_style`：最终汇报模板四段顺序与提示词/help 要求；
+- `readability_helpers_cover_cn_and_no_duplicate_id`：中文措辞辅助函数（状态、阶段、事件名、note 翻译）与 slug 不重复 id；
+- `rendered_docs_have_no_duplicate_ids_or_english_enums`：真实渲染出来的 report/review/retro 里不残留英文枚举后缀和重复编号；
+- `history_notes_and_status_are_human_readable`：过程记录去重后的中文说明和 `status`/`current` 输出可读；
+- `docs_suggested_path_does_not_repeat_task_id_for_cn_title`：纯中文标题的建议文档路径不再出现 `t4-t4`。
 
-另有 `tests/docs_layout.rs`（3 条，保证 `docs/` 目录结构与索引有效）和 `tests/public_hygiene.rs`（3 条）。当前 `cargo test` 结果：单元测试 123 条通过，加上 3 + 3 条集成测试全部通过。
+另有 `tests/docs_layout.rs`（3 条，保证 `docs/` 目录结构与索引有效）和 `tests/public_hygiene.rs`（3 条）。当前 `cargo test` 结果：单元测试 127 条通过，加上 3 + 3 条集成测试全部通过；改完代码先跑 `cargo fmt`（CI 有格式检查）。

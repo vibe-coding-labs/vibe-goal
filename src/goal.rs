@@ -2213,10 +2213,11 @@ pub fn budget_efficiency_lines(st: &GoalState, now: i64) -> (bool, Vec<String>, 
     let unlimited = b.turns_max == 0 && b.tokens_max == 0 && b.minutes_max == 0;
     let axis = |label: &str, used: u64, max: u64, pct: Option<u64>| -> String {
         if max == 0 {
-            format!("- {label}：{used}/∞（不限）")
+            format!("- {}：{used}/∞（不限）", axis_cn(label))
         } else {
             format!(
-                "- {label}：{used}/{max}（{}%）",
+                "- {}：{used}/{max}（{}%）",
+                axis_cn(label),
                 pct.map(|p| p.to_string()).unwrap_or_else(|| "0".into())
             )
         }
@@ -2232,7 +2233,10 @@ pub fn budget_efficiency_lines(st: &GoalState, now: i64) -> (bool, Vec<String>, 
         ),
     ];
     if let Some(axis_name) = budget_nearing_limit(st, now) {
-        lines.push(format!("- 最紧轴：{axis_name}（已用 ≥{BUDGET_WARN_PCT}%）"));
+        lines.push(format!(
+            "- 最紧的是{}（已用 ≥{BUDGET_WARN_PCT}%）",
+            axis_cn(axis_name)
+        ));
     }
     let exceeded = budget_exhausted_detail(st, now);
     let finished = st.lifecycle == L_ACHIEVED;
@@ -2250,12 +2254,12 @@ pub fn budget_efficiency_lines(st: &GoalState, now: i64) -> (bool, Vec<String>, 
     } else if finished {
         "不限预算下完成：建议下次在提示词里给出轮次/token/时长，便于衡量是否空转。".to_string()
     } else if let Some((axis_name, detail)) = exceeded {
-        format!("预算耗尽（先耗尽 {axis_name}）：{detail}")
+        budget_exhausted_cn(axis_name, &detail)
     } else if unlimited {
         "不限预算：没有上限就无法判断是否空转，可考虑在提示词里加上预算。".to_string()
     } else {
         format!(
-            "未完成，预算仍有余量（turns 已用 {}%）：继续推进或收窄范围。",
+            "未完成，预算仍有余量（轮次已用 {}%）：继续推进或收窄范围。",
             pt.map(|p| p.to_string()).unwrap_or_else(|| "0".into())
         )
     };
@@ -2270,7 +2274,8 @@ pub fn stop_advice_line(st: &GoalState, now: i64) -> Option<String> {
                 .to_string(),
         ),
         StopAdvice::WrapUp(axis) => Some(format!(
-            "【预算平衡】{axis} 已用 ≥{BUDGET_WARN_PCT}%：优先收尾当前任务（落证据→finish），别开新的大改动；确实还需要更多预算就 `vibe-goal extend --turns/--tokens/--minutes` 并在说明里写清理由。\n"
+            "【预算平衡】{} 已用 ≥{BUDGET_WARN_PCT}%：优先收尾当前任务（落证据→finish），别开新的大改动；确实还需要更多预算就 `vibe-goal extend --turns/--tokens/--minutes` 并在说明里写清理由。\n",
+            axis_cn(axis)
         )),
         StopAdvice::StallWithBudget(n) => Some(format!(
             "【预算平衡】已连续 {n} 轮无进展且有预算上限：换方案或 `vibe-goal block \"原因\"`，不要用剩余预算重复同样的尝试。\n"
@@ -2426,7 +2431,352 @@ fn task_status_cn(s: &str) -> &'static str {
     }
 }
 
+/// 去掉标题自带的 `<任务id> ` / `<任务id>：` 前缀后的纯标题，避免渲染出 `T1 T1 …` 的重复。
+/// 只有剩余部分以空白或常见分隔符开头时才认为带前缀（`T10…` 不会被误删）。
+fn title_without_id(t: &Task) -> &str {
+    strip_task_id_prefix(&t.id, &t.title)
+}
+
+/// 同 `title_without_id`，但按 (id, title) 两个字符串工作，供没有 `Task` 对象的摘要结构复用。
+fn strip_task_id_prefix<'a>(id: &str, title: &'a str) -> &'a str {
+    match title.strip_prefix(id) {
+        Some(rest) => {
+            let mut chars = rest.chars();
+            let prefixed = match chars.next() {
+                None => true,
+                Some(c) => c.is_whitespace() || !c.is_alphanumeric(),
+            };
+            if prefixed {
+                rest.trim_start_matches(|c: char| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            '：' | ':'
+                                | '—'
+                                | '–'
+                                | '-'
+                                | '、'
+                                | '.'
+                                | '）'
+                                | ')'
+                                | ']'
+                                | '】'
+                                | '」'
+                        )
+                })
+                .trim()
+            } else {
+                title
+            }
+        }
+        None => title,
+    }
+}
+
+/// 任务的行内标签：`T1 标题`；标题自带 `T1 ` 前缀时不会重复成 `T1 T1 标题`。
+fn task_label(t: &Task) -> String {
+    let title = title_without_id(t);
+    if title.is_empty() {
+        t.id.clone()
+    } else {
+        format!("{} {}", t.id, title)
+    }
+}
+
+/// 句子里引用的任务名：`T1「标题」`（同样去掉重复前缀）。
+fn task_label_quoted(t: &Task) -> String {
+    let title = title_without_id(t);
+    if title.is_empty() {
+        t.id.clone()
+    } else {
+        format!("{}「{}」", t.id, title)
+    }
+}
+
+/// 阶段名的中文说明（面向读者的报告/复盘/审查用；续跑提示里的英文阶段名保持不变）。
+fn phase_cn(name: &str) -> &str {
+    match name {
+        "research" => "调研",
+        "plan" => "方案",
+        "implement" => "实现",
+        "review" => "审查",
+        "verify" => "验证",
+        "retro" => "回顾",
+        "red" => "红",
+        "green" => "绿",
+        "refactor" => "重构",
+        "reproduce" => "复现",
+        "hypothesis" => "假设定位",
+        "fix" => "修复",
+        "regression" => "回归",
+        "baseline" => "基线",
+        "step" => "小步",
+        "checklist" => "清单",
+        "findings" => "问题清单",
+        _ => name,
+    }
+}
+
+/// 阶段进度行的中文版（状态符号与英文版一致），供报告/复盘/审查展示。
+fn render_phases_line_cn(t: &Task) -> String {
+    if t.phases.is_empty() {
+        return String::new();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for p in &t.phases {
+        let mark = match p.status_eff() {
+            "passed" => "✓",
+            "skipped" => "⤼",
+            "active" => "▶",
+            "blocked" => "⛔",
+            _ => "·",
+        };
+        parts.push(format!("{mark}{}", phase_cn(&p.name)));
+    }
+    parts.join(" → ")
+}
+
+/// 方法论的中文名（英文原名放括号里或单独列）。
+fn methodology_cn(name: &str) -> &str {
+    match name {
+        "standard" | "default" => "标准流程",
+        "tdd" => "测试先行",
+        "debug" => "根因调试",
+        "refactor" => "小步重构",
+        "review" => "审查驱动",
+        "light" => "轻量流程",
+        "custom" => "自定义流程",
+        _ => name,
+    }
+}
+
+/// 门控等级的中文名。
+fn gate_label_cn(label: &str) -> &str {
+    match label {
+        "strict" => "严格",
+        "standard" => "标准",
+        "light" => "轻量",
+        other => other,
+    }
+}
+
+/// 门控等级（枚举）的中文名。
+fn gate_cn(tier: GateTier) -> &'static str {
+    match tier {
+        GateTier::Strict => "严格",
+        GateTier::Standard => "标准",
+        GateTier::Light => "轻量",
+    }
+}
+
+/// 预算轴名的中文说法（turns/tokens/minutes）。
+fn axis_cn(axis: &str) -> &str {
+    match axis {
+        "turns" => "轮次",
+        "tokens" => "token 数",
+        "minutes" => "时长",
+        other => other,
+    }
+}
+
+/// 把历史事件的原始 note（内部格式，带英文阶段名/`c1`/绝对路径等）翻成给人看的说法。
+/// 去重仍按原始 note 做指纹，这里只影响展示文本。
+fn history_note_cn(st: &GoalState, event: &str, note: &str) -> String {
+    let n = note.trim();
+    if n.is_empty() {
+        return String::new();
+    }
+    match event {
+        "phase-passed" => {
+            // 原始格式：`{tid} {from} -> {to}` 或 `{tid} {from} -> done`
+            if let Some((tid, rest)) = n.split_once(' ') {
+                if let Some((from, to)) = rest.split_once(" -> ") {
+                    let to_cn = if to == "done" {
+                        "全部完成".to_string()
+                    } else {
+                        phase_cn(to).to_string()
+                    };
+                    return format!("{tid}：{} → {}", phase_cn(from), to_cn);
+                }
+            }
+            n.to_string()
+        }
+        "phase-skipped" => {
+            // 原始格式：`{tid} {phase}: {reason}`
+            if let Some((tid, rest)) = n.split_once(' ') {
+                if let Some((ph, reason)) = rest.split_once(": ") {
+                    return format!("{tid}：跳过{}阶段，原因：{reason}", phase_cn(ph));
+                }
+            }
+            n.to_string()
+        }
+        "retro" => {
+            // 原始存的是绝对路径：给人看时换成会话目录里的相对路径。
+            if n.ends_with("retro.md") {
+                format!("已生成 {}", session_rel_path_for(st, "", "retro.md"))
+            } else {
+                n.to_string()
+            }
+        }
+        "evidence" | "evidence(tag)" => {
+            // 原始格式：`{tid} c{n}: {note}` → `{tid} 第 {n} 条验收标准：{note}`
+            if let Some((tid, rest)) = n.split_once(' ') {
+                if let Some(after_c) = rest.strip_prefix('c') {
+                    if let Some((num, ev)) = after_c.split_once(": ") {
+                        if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+                            return format!("{tid} 第 {num} 条验收标准：{ev}");
+                        }
+                    }
+                }
+            }
+            n.to_string()
+        }
+        "validate-passed" => {
+            // 原始格式：`{tid}（连续 {passes} 轮）自动记 c1：{summary}`
+            if let Some((head, summary)) = n.split_once("自动记 c1：") {
+                return format!("{head}自动记第 1 条验收标准：{summary}");
+            }
+            n.to_string()
+        }
+        "review" => {
+            // 原始格式：`{tid}: （auto）goal finish 自动生成审查产物` 等
+            if let Some((tid, rest)) = n.split_once(": ") {
+                let r = rest
+                    .trim_start_matches("（auto）")
+                    .replace(
+                        "goal finish 自动生成审查产物",
+                        "goal finish 时自动生成审查产物",
+                    )
+                    .replace(
+                        "phase next --all 自动生成审查产物",
+                        "推进阶段时自动生成审查产物",
+                    );
+                return format!("{tid}：{r}");
+            }
+            n.to_string()
+        }
+        "task-blocked" | "task-blocked(tag)" => {
+            // 原始格式：`{tid}: {reason}`
+            if let Some((tid, rest)) = n.split_once(": ") {
+                return format!("{tid}：{rest}");
+            }
+            n.to_string()
+        }
+        "validate-failed" => {
+            // 原始格式：`{tid}: {summary}`
+            if let Some((tid, rest)) = n.split_once(": ") {
+                return format!("{tid}：{rest}");
+            }
+            n.to_string()
+        }
+        "budget-inferred" => {
+            // 原始格式：`{summary（turns≤.. tokens≤.. minutes≤..）}（来源：目标文本）`
+            n.replace("turns≤", "轮次≤")
+                .replace("tokens≤", "token 数≤")
+                .replace("minutes≤", "分钟≤")
+        }
+        "budget-limited" => {
+            if n == "turns" || n == "tokens" || n == "minutes" {
+                axis_cn(n).to_string()
+            } else {
+                n.to_string()
+            }
+        }
+        "session-rebound" => {
+            // 原始格式：`{old_dir} -> {sid}`
+            if let Some((old, sid)) = n.split_once(" -> ") {
+                return format!("从 {} 重绑到 {}", old, sid);
+            }
+            n.to_string()
+        }
+        _ => n.to_string(),
+    }
+}
+
+/// 过程事件的中文说明；未知事件回退原名，不丢信息。
+fn event_cn(event: &str) -> &str {
+    match event {
+        "evidence" | "evidence(tag)" => "记录证据",
+        "validate-passed" => "validate 通过",
+        "validate-failed" => "validate 失败",
+        "phase-passed" => "阶段通过",
+        "phase-skipped" => "跳过阶段",
+        "budget-inferred" => "预算识别",
+        "plan-created" => "建立计划",
+        "task-added" => "新增任务",
+        "task-achieved" => "任务完成",
+        "task-achieved(auto)" => "任务自动验收",
+        "task-achieved(tag)" => "任务自动验收",
+        "task-blocked" | "task-blocked(tag)" => "任务阻塞",
+        "started" => "开始推进",
+        "approved" => "人工批准",
+        "auto-approved" => "自动批准",
+        "achieved" => "目标达成",
+        "unmet" => "目标未达成",
+        "retro" => "复盘",
+        "review" => "审查",
+        "rotate" => "上下文轮换",
+        "auto-paused" => "自动暂停",
+        "paused" => "暂停",
+        "resumed" => "恢复",
+        "abandoned" => "放弃目标",
+        "budget-limited" => "预算耗尽",
+        "budget-inherited" => "继承预算",
+        "extended" => "追加预算",
+        "extended-still-limited" => "追加后仍受限",
+        "human-attached" => "人工接管",
+        "human-released" => "人工交还",
+        "session-rebound" => "会话重绑",
+        "phases-added" => "补充阶段",
+        "phase-reset" => "重置阶段",
+        _ => event,
+    }
+}
+
+/// 结束原因的中文说法：内部存的英文原因只作为状态字段，展示给人看时翻成中文。
+fn ended_reason_cn(reason: &str) -> String {
+    if reason == "all tasks achieved" {
+        return "全部任务达成".into();
+    }
+    if reason == "abandoned" {
+        return "已放弃".into();
+    }
+    if let Some(rest) = reason.strip_prefix("blocked on ") {
+        if let Some((id, why)) = rest.split_once(": ") {
+            return format!("任务 {id} 阻塞：{why}");
+        }
+        return format!("任务阻塞：{rest}");
+    }
+    if let Some(rest) = reason.strip_prefix("budget exhausted: ") {
+        let (axis, detail) = rest
+            .split_once(" (")
+            .map(|(a, d)| (a, d.trim_end_matches(')').to_string()))
+            .unwrap_or((rest, String::new()));
+        return budget_exhausted_cn(axis, &detail);
+    }
+    reason.to_string()
+}
+
+/// 预算耗尽的展示文案：把 `turns 5/5, tokens 10/0, minutes 0/0` 这串英文轴名换成中文。
+fn budget_exhausted_cn(axis: &str, detail: &str) -> String {
+    let inner = detail
+        .split_once('(')
+        .and_then(|(_, r)| r.split_once(')'))
+        .map(|(s, _)| s)
+        .unwrap_or(detail);
+    let nums = inner
+        .replace("turns", "轮次")
+        .replace("tokens", "token 数")
+        .replace("minutes", "分钟");
+    if nums.trim().is_empty() {
+        format!("预算耗尽，先耗尽的是{}", axis_cn(axis))
+    } else {
+        format!("预算耗尽，先耗尽的是{}（{nums}）", axis_cn(axis))
+    }
+}
+
 /// 把一段可能多行的文字压成一行（空白折叠并只取第一句），再按字数截断，供「关键结果」一句话使用。
+/// 截断优先落在子句边界（逗号/顿号/冒号/破折号/空白），避免把词从中间切断。
 fn one_line_text(s: &str, max_chars: usize) -> String {
     let joined = s.split_whitespace().collect::<Vec<_>>().join(" ");
     let first = joined
@@ -2435,7 +2785,45 @@ fn one_line_text(s: &str, max_chars: usize) -> String {
         .unwrap_or(joined.as_str())
         .trim()
         .to_string();
-    truncate_title(&first, max_chars)
+    if first.chars().count() <= max_chars {
+        return first;
+    }
+    let chars: Vec<char> = first.chars().collect();
+    let window = &chars[..max_chars.min(chars.len())];
+    let is_clause = |c: char| matches!(c, '，' | ',' | '、' | '：' | ':' | '—' | '–' | '；' | ';');
+    let mut clause_cut = 0usize;
+    for (i, &c) in window.iter().enumerate() {
+        if is_clause(c) {
+            clause_cut = i;
+        }
+    }
+    let cut = if clause_cut >= max_chars / 2 {
+        clause_cut
+    } else {
+        let mut space_cut = 0usize;
+        for (i, &c) in window.iter().enumerate() {
+            if c.is_whitespace() {
+                space_cut = i;
+            }
+        }
+        if space_cut >= max_chars / 2 {
+            space_cut
+        } else {
+            max_chars.saturating_sub(1)
+        }
+    };
+    let mut t: String = chars[..cut].iter().collect();
+    while t.ends_with(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '，' | ',' | '、' | '：' | ':' | '—' | '–' | '「' | '（' | '；' | ';'
+            )
+    }) {
+        t.pop();
+    }
+    t.push('…');
+    t
 }
 
 /// 报告「关键结果」里每个任务的一句话：标题 + 完成后对用户意味着什么 + 验收情况。
@@ -2446,30 +2834,29 @@ fn key_result_line(t: &Task) -> String {
         "active" => "▶",
         _ => "·",
     };
-    let tag = format!(
-        "[{}{}]",
-        t.status,
-        if t.status == "achieved" && t.auto_achieved {
-            "/auto"
-        } else {
-            ""
-        }
-    );
-    let desc = one_line_text(&t.description, 80);
+    let tag = match t.status.as_str() {
+        "achieved" if t.auto_achieved => "（已完成·自动验收）",
+        "achieved" => "（已完成）",
+        "active" => "（进行中）",
+        "blocked" => "（已阻塞）",
+        "pending" => "（待开始）",
+        _ => "（状态未知）",
+    };
+    let desc = one_line_text(&t.description, 100);
     let desc = desc.trim_end_matches(['。', '.', '；', ';']).to_string();
     let meaning = match t.status.as_str() {
         "achieved" => {
             if desc.is_empty() {
-                "已完成，可以直接交付使用。".to_string()
+                "已通过验收，可以直接交付使用。".to_string()
             } else {
-                format!("已完成：{desc}，可以直接交付使用。")
+                format!("{desc}；已通过验收，可以直接交付使用。")
             }
         }
         "active" => {
             if desc.is_empty() {
-                "正在做，尚未完成。".to_string()
+                "正在推进，尚未完成。".to_string()
             } else {
-                format!("正在做：{desc}（尚未完成）。")
+                format!("当前在做：{desc}（尚未完成）。")
             }
         }
         "blocked" => {
@@ -2504,17 +2891,17 @@ fn key_result_line(t: &Task) -> String {
     };
     let acceptance = if t.status == "achieved" {
         let how = if t.auto_achieved {
-            "自动验收（tag/hook）"
+            "自动验收"
         } else {
-            "人工 achieve"
+            "人工确认完成"
         };
         format!("{cov}，{val}，完成方式：{how}")
     } else {
         format!("{cov}，{val}")
     };
     format!(
-        "- {mark} **{} {}** {tag}：{meaning}验收情况：{acceptance}。\n",
-        t.id, t.title
+        "- {mark} **{}**{tag}：{meaning}验收情况：{acceptance}。\n",
+        task_label(t)
     )
 }
 
@@ -2535,14 +2922,10 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
     let pass_cnt = total.saturating_sub(failures.len());
 
     out.push_str(&format!("# vibe-goal 交付报告：{}\n\n", st.goal_id));
-    out.push_str(&format!("- 目标：{}\n", st.mission));
-    out.push_str(&format!(
-        "- 状态：{}（{}）",
-        lifecycle_cn(&st.lifecycle),
-        st.lifecycle
-    ));
+    out.push_str(&format!("- 目标：{}\n", one_line_text(&st.mission, 160)));
+    out.push_str(&format!("- 状态：{}", lifecycle_cn(&st.lifecycle)));
     if let Some(r) = &st.ended_reason {
-        out.push_str(&format!("，结束原因：{r}"));
+        out.push_str(&format!("，结束原因：{}", ended_reason_cn(r)));
     }
     out.push('\n');
     out.push_str(&format!("- 进度：{done}/{total} 完成\n\n"));
@@ -2552,9 +2935,8 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
     {
         let mut c = String::new();
         c.push_str(&format!(
-            "这个目标目前处于「{}（{}）」状态，{total} 个任务里已完成 {done} 个。",
-            lifecycle_cn(&st.lifecycle),
-            st.lifecycle
+            "这个目标目前处于「{}」状态，{total} 个任务里已完成 {done} 个。",
+            lifecycle_cn(&st.lifecycle)
         ));
         if total == 0 {
             c.push_str("当前还没有拆分出任务。");
@@ -2597,9 +2979,9 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
             .filter(|t| t.status != "achieved")
             .map(|t| {
                 if t.status == "blocked" && !t.block_reason.is_empty() {
-                    format!("{} {}（阻塞：{}）", t.id, t.title, t.block_reason)
+                    format!("{}（阻塞：{}）", task_label(t), t.block_reason)
                 } else {
-                    format!("{} {}（{}）", t.id, t.title, task_status_cn(&t.status))
+                    format!("{}（{}）", task_label(t), task_status_cn(&t.status))
                 }
             })
             .collect();
@@ -2653,7 +3035,7 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
     }
     out.push_str("### 质量摘要（真实产出）\n\n");
     out.push_str(&format!(
-        "证据合格率 {q_pct}%（{} 条；auto {} / human {}）；重复证据 {} 条；有效验收覆盖 {}/{}；距上次进展停滞 {} 轮。\n\n",
+        "证据合格率 {q_pct}%（{} 条；自动记录 {} 条、人工填写 {} 条）；重复证据 {} 条；有效验收覆盖 {}/{}；距上次进展停滞 {} 轮。\n\n",
         q.ev_total,
         q.auto_ev,
         q.ev_total.saturating_sub(q.auto_ev),
@@ -2685,27 +3067,24 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
             .join("、");
         if failed.is_empty() {
             out.push_str(&format!(
-                "- {} {}：{}/{} 通过（{}）\n",
-                t.id,
-                t.title,
+                "- {}：{}/{} 通过（{}）\n",
+                task_label(t),
                 passed,
                 items.len(),
                 ok_list
             ));
         } else if ok_list.is_empty() {
             out.push_str(&format!(
-                "- {} {}：{}/{} 通过（未通过：{}）\n",
-                t.id,
-                t.title,
+                "- {}：{}/{} 通过（未通过：{}）\n",
+                task_label(t),
                 passed,
                 items.len(),
                 failed.join("；")
             ));
         } else {
             out.push_str(&format!(
-                "- {} {}：{}/{} 通过（{}；未通过：{}）\n",
-                t.id,
-                t.title,
+                "- {}：{}/{} 通过（{}；未通过：{}）\n",
+                task_label(t),
                 passed,
                 items.len(),
                 ok_list,
@@ -2725,8 +3104,8 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
     out.push_str("## 附录\n\n");
     out.push_str("### 任务证据明细（可复核锚点）\n\n");
     for t in &st.tasks {
-        out.push_str(&format!("#### {} {}\n\n", t.id, t.title));
-        out.push_str(&format!("- 状态：{}", t.status));
+        out.push_str(&format!("#### {}\n\n", task_label(t)));
+        out.push_str(&format!("- 状态：{}", task_status_cn(&t.status)));
         if t.status == "achieved" && t.auto_achieved {
             out.push_str("（自动验收）");
         }
@@ -2778,29 +3157,30 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
             let fp = evidence_fingerprint(&h.note);
             if !fp.is_empty() && !seen.insert(fp) {
                 out.push_str(&format!(
-                    "- {} `{}` （与上文重复，已省略）\n",
+                    "- {} {}（与上文重复，已省略）\n",
                     crate::util::fmt_time(h.ts),
-                    h.event
+                    event_cn(&h.event)
                 ));
                 continue;
             }
+            let note_cn = history_note_cn(st, &h.event, &h.note);
             let limit = if h.event.starts_with("evidence") {
                 120
             } else {
                 200
             };
-            let lines = format_evidence_lines(&h.note, limit, "");
+            let lines = format_evidence_lines(&note_cn, limit, "");
             if lines.is_empty() {
                 out.push_str(&format!(
-                    "- {} `{}`\n",
+                    "- {} {}\n",
                     crate::util::fmt_time(h.ts),
-                    h.event
+                    event_cn(&h.event)
                 ));
             } else {
                 out.push_str(&format!(
-                    "- {} `{}` {}\n",
+                    "- {} {}：{}\n",
                     crate::util::fmt_time(h.ts),
-                    h.event,
+                    event_cn(&h.event),
                     lines[0]
                 ));
                 for l in &lines[1..] {
@@ -2817,26 +3197,25 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
     // 方法论与阶段：每任务的方法论/分级/阶段完成情况 + 审查/复盘产物状态
     out.push_str("### 方法论与阶段\n\n");
     out.push_str(
-        "| 任务 | kind/risk | gate | 方法论 | 阶段 | 审查产物 |\n|---|---|---|---|---|---|\n",
+        "| 任务 | 类型/风险 | 门控 | 方法论 | 阶段 | 审查产物 |\n|---|---|---|---|---|---|\n",
     );
     for t in &st.tasks {
         let phases = if t.phases.is_empty() {
             "（无阶段）".to_string()
         } else {
-            render_phases_line(t)
+            render_phases_line_cn(t)
         };
         let rv = if task_review_passed(t) { "有" } else { "—" };
         out.push_str(&format!(
-            "| {} {} | {}/{} | {} | {} | {} | {} |\n",
-            t.id,
-            truncate_title(&t.title, 40),
-            task_kind(t),
-            task_risk(t),
-            gate_for(t).label(),
+            "| {} | {}/{} | {} | {} | {} | {} |\n",
+            truncate_title(&task_label(t), 40),
+            kind_cn(&task_kind(t)),
+            risk_cn(&task_risk(t)),
+            gate_cn(gate_for(t)),
             if t.methodology.is_empty() {
-                "—"
+                "—".to_string()
             } else {
-                &t.methodology
+                format!("{}（{}）", methodology_cn(&t.methodology), t.methodology)
             },
             phases,
             rv
@@ -2871,7 +3250,7 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
             .filter(|t| t.status == "achieved" && !t.auto_achieved)
             .count();
         out.push_str(&format!(
-            "- 事件：evidence {}；validate 失败 {}；rotate {}；auto-achieved {}；人工 achieve {}；blocked {}\n",
+            "- 事件：记录证据 {} 条；validate 失败 {} 次；上下文轮换 {} 次；自动验收 {} 个；人工确认完成 {} 个；任务阻塞 {} 个\n",
             g("evidence") + g("evidence(tag)"),
             g("validate-failed"),
             g("rotate"),
@@ -2942,7 +3321,7 @@ pub fn render_delivery_summary(st: &GoalState, _now: i64) -> String {
     } else {
         let mut sentences: Vec<String> = Vec::new();
         for t in &st.tasks {
-            let desc = one_line_text(&t.description, 80);
+            let desc = one_line_text(&t.description, 100);
             let desc = desc.trim_end_matches(['。', '.', '；', ';']);
             match t.status.as_str() {
                 "achieved" => {
@@ -2960,7 +3339,7 @@ pub fn render_delivery_summary(st: &GoalState, _now: i64) -> String {
                             t.criteria.len()
                         )
                     };
-                    sentences.push(format!("{}「{}」{what}（{cov}）。", t.id, t.title));
+                    sentences.push(format!("{}{what}（{cov}）。", task_label_quoted(t)));
                 }
                 "blocked" => {
                     let why = if t.block_reason.trim().is_empty() {
@@ -2969,14 +3348,14 @@ pub fn render_delivery_summary(st: &GoalState, _now: i64) -> String {
                         one_line_text(&t.block_reason, 80)
                     };
                     sentences.push(format!(
-                        "{}「{}」被阻塞（{why}），还没有完成。",
-                        t.id, t.title
+                        "{}被阻塞（{why}），还没有完成。",
+                        task_label_quoted(t)
                     ));
                 }
                 "active" => {
-                    sentences.push(format!("{}「{}」还在进行中，尚未完成。", t.id, t.title))
+                    sentences.push(format!("{}还在进行中，尚未完成。", task_label_quoted(t)))
                 }
-                _ => sentences.push(format!("{}「{}」还没有开始。", t.id, t.title)),
+                _ => sentences.push(format!("{}还没有开始。", task_label_quoted(t))),
             }
         }
         out.push_str(&sentences.join(""));
@@ -3038,8 +3417,8 @@ pub fn render_delivery_summary(st: &GoalState, _now: i64) -> String {
             one_line_text(&t.block_reason, 80)
         };
         risk.push(format!(
-            "{}「{}」被阻塞（{why}），需要先解决",
-            t.id, t.title
+            "{}被阻塞（{why}），需要先解决",
+            task_label_quoted(t)
         ));
     }
     if !weak.is_empty() {
@@ -3112,23 +3491,29 @@ pub fn docs_suggested_path(st: &GoalState, t: Option<&Task>, now: i64) -> String
                 "refactor" | "perf" => "design",
                 _ => "design",
             };
-            let slug = format!(
-                "{}-{}",
-                t.id.to_ascii_lowercase(),
-                t.title
-                    .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() {
+            let title_slug = title_without_id(t)
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
                         c.to_ascii_lowercase()
                     } else {
                         '-'
-                    })
-                    .collect::<String>()
-                    .trim_matches('-')
-                    .chars()
-                    .take(40)
-                    .collect::<String>()
-            );
-            (cat, slug.trim_end_matches('-').to_string())
+                    }
+                })
+                .collect::<String>()
+                .trim_matches('-')
+                .chars()
+                .take(40)
+                .collect::<String>();
+            // 纯中文标题按 ASCII 过滤后会只剩空串，别退化成 `t4-t4` 这种重复编号：
+            // 有 slug 用 `{id}-{slug}`，没有就只用 `{id}`。
+            let tid = t.id.to_ascii_lowercase();
+            let slug = if title_slug.is_empty() || title_slug == tid {
+                tid
+            } else {
+                format!("{tid}-{title_slug}")
+            };
+            (cat, slug)
         }
         None => ("audits", st.goal_id.to_ascii_lowercase()),
     };
@@ -3188,7 +3573,9 @@ fn render_handoff_for(st: &GoalState, sid_hint: &str, now: i64) -> String {
             let t = &st.tasks[i];
             out.push_str(&format!(
                 "- **{} — {}**（状态：{}）\n",
-                t.id, t.title, t.status
+                t.id,
+                title_without_id(t),
+                t.status
             ));
             if !t.description.is_empty() {
                 out.push_str(&format!("- 描述：{}\n", t.description));
@@ -3294,7 +3681,7 @@ fn render_handoff_for(st: &GoalState, sid_hint: &str, now: i64) -> String {
     for t in &st.tasks {
         if t.status == "achieved" {
             any = true;
-            out.push_str(&format!("- ✓ {} {}\n", t.id, t.title));
+            out.push_str(&format!("- ✓ {}\n", task_label(t)));
             for e in t.evidence.iter().rev().take(2) {
                 out.push_str(&format!(
                     "  - c{}：{}\n",
@@ -3304,7 +3691,7 @@ fn render_handoff_for(st: &GoalState, sid_hint: &str, now: i64) -> String {
             }
         } else if t.status == "blocked" {
             any = true;
-            out.push_str(&format!("- ⛔ {} {}：{}\n", t.id, t.title, t.block_reason));
+            out.push_str(&format!("- ⛔ {}：{}\n", task_label(t), t.block_reason));
         }
     }
     if !any {
@@ -3317,9 +3704,8 @@ fn render_handoff_for(st: &GoalState, sid_hint: &str, now: i64) -> String {
     } else {
         for t in rest {
             out.push_str(&format!(
-                "- · {} {}（criteria {} 条）\n",
-                t.id,
-                t.title,
+                "- · {}（criteria {} 条）\n",
+                task_label(t),
                 t.criteria.len()
             ));
         }
@@ -3394,8 +3780,11 @@ fn archive_transcript_for(
 pub fn render_status(st: &GoalState, now: i64) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "goal: {} ({})\nmission: {}\nlifecycle: {}\n",
-        st.goal_id, st.lifecycle, st.mission, st.lifecycle
+        "goal：{}（{}）\n目标：{}\n状态：{}\n",
+        st.goal_id,
+        lifecycle_cn(&st.lifecycle),
+        st.mission,
+        lifecycle_cn(&st.lifecycle)
     ));
     // 质量健康行：证据合格、重复证据、自动/人工占比（让 status 一眼看到真实产出质量）
     let ev_total: usize = st.tasks.iter().map(|t| t.evidence.len()).sum();
@@ -3427,7 +3816,7 @@ pub fn render_status(st: &GoalState, now: i64) -> String {
         (ev_ok * 100) / ev_total
     };
     out.push_str(&format!(
-        "质量：证据合格率 {}%（{} 条，auto {} / human {}）；重复证据 {} 条\n",
+        "质量：证据合格率 {}%（{} 条，自动记录 {} 条、人工填写 {} 条）；重复证据 {} 条\n",
         q_pct,
         ev_total,
         auto_ev,
@@ -3453,7 +3842,7 @@ pub fn render_status(st: &GoalState, now: i64) -> String {
     let (pt, pk, pm) = budget_pct(st, now);
     let pct = |x: Option<u64>| x.map(|v| format!(" {v}%")).unwrap_or_default();
     out.push_str(&format!(
-        "budget: turns {}/{}{}, tokens {}/{}{}, minutes {}/{}{}（已用 {:.1}m）\n",
+        "预算：轮次 {}/{}{}；token 数 {}/{}{}；时长 {}/{}{}（已用 {:.1} 分钟）\n",
         b.turns_used,
         big(b.turns_max),
         pct(pt),
@@ -3474,7 +3863,10 @@ pub fn render_status(st: &GoalState, now: i64) -> String {
         out.push_str(&format!("预算来源：{label}\n"));
     }
     if let Some(axis) = budget_nearing_limit(st, now) {
-        out.push_str(&format!("⚠ 预算将尽（{axis} 已用 ≥{BUDGET_WARN_PCT}%）\n"));
+        out.push_str(&format!(
+            "⚠ 预算将尽（{} 已用 ≥{BUDGET_WARN_PCT}%）\n",
+            axis_cn(axis)
+        ));
     }
     {
         let transcript_bytes = std::fs::metadata(&st.transcript_path)
@@ -3482,7 +3874,7 @@ pub fn render_status(st: &GoalState, now: i64) -> String {
             .unwrap_or(0);
         let rotate_hint = rotate_needed(transcript_bytes, st.context_tokens);
         out.push_str(&format!(
-            "context: {} tokens（峰值 {} tokens；rotate 阈值 {} tokens / {} MiB；transcript {} MiB{}{}）\n",
+            "上下文：{} tokens（峰值 {} tokens；轮换阈值 {} tokens / {} MiB；对话记录 {} MiB{}{}）\n",
             st.context_tokens,
             st.context_peak_tokens,
             rotate_context_threshold().min(1_000_000_000),
@@ -3497,10 +3889,10 @@ pub fn render_status(st: &GoalState, now: i64) -> String {
         ));
     }
     if !st.cursor.is_empty() {
-        out.push_str(&format!("cursor: {}\n", st.cursor));
+        out.push_str(&format!("当前任务：{}\n", st.cursor));
     }
     if let Some(r) = &st.ended_reason {
-        out.push_str(&format!("ended_reason: {r}\n"));
+        out.push_str(&format!("结束原因：{}\n", ended_reason_cn(r)));
     }
     out.push_str("\n任务列表：\n");
     for (i, t) in st.tasks.iter().enumerate() {
@@ -3519,16 +3911,23 @@ pub fn render_status(st: &GoalState, now: i64) -> String {
         } else {
             t.validate.as_str()
         };
-        let auto_tag = if t.auto_achieved { "/auto" } else { "" };
-        let gate_tag = format!("{}/{}[{}]", task_kind(t), task_risk(t), gate_for(t).label());
+        let auto_tag = if t.auto_achieved {
+            "·自动验收"
+        } else {
+            ""
+        };
+        let gate_tag = format!(
+            "{}/{}（{}门控）",
+            kind_cn(&task_kind(t)),
+            risk_cn(&task_risk(t)),
+            gate_cn(gate_for(t))
+        );
         out.push_str(&format!(
-            "  {mark} {n}. {id} {title} [{status}{auto_tag}] {gate_tag} criteria={cnt} validate={val}\n",
+            "  {mark} {n}. {} [{}{auto_tag}] {gate_tag} 验收标准 {} 条；validate 命令：{val}\n",
+            task_label(t),
+            task_status_cn(&t.status),
+            t.criteria.len(),
             n = i + 1,
-            id = t.id,
-            title = t.title,
-            status = t.status,
-            cnt = t.criteria.len(),
-            val = val,
         ));
         if !t.criteria.is_empty() {
             let covered = covered_criteria(t);
@@ -3553,7 +3952,7 @@ pub fn render_status(st: &GoalState, now: i64) -> String {
             out.push_str(&format!("      证据：{} 条\n", t.evidence.len()));
         }
         if !t.phases.is_empty() {
-            out.push_str(&format!("      阶段：{}\n", render_phases_line(t)));
+            out.push_str(&format!("      阶段：{}\n", render_phases_line_cn(t)));
         }
         if !t.block_reason.is_empty() {
             out.push_str(&format!("      阻塞：{}\n", t.block_reason));
@@ -3569,37 +3968,37 @@ pub fn render_cursor(st: &GoalState, now: i64) -> String {
     };
     let t = &st.tasks[idx];
     let mut out = String::new();
-    out.push_str(&format!("current task: {} — {}\n", t.id, t.title));
+    out.push_str(&format!("当前任务：{} — {}\n", t.id, title_without_id(t)));
     if !t.description.is_empty() {
-        out.push_str(&format!("description: {}\n", t.description));
+        out.push_str(&format!("说明：{}\n", t.description));
     }
     if !t.phases.is_empty() {
         out.push_str(&format!(
-            "methodology: {}\nphases: {}\n",
+            "方法论：{}\n阶段：{}\n",
             if t.methodology.is_empty() {
-                "未命名"
+                "未命名".to_string()
             } else {
-                &t.methodology
+                format!("{}（{}）", methodology_cn(&t.methodology), t.methodology)
             },
-            render_phases_line(t)
+            render_phases_line_cn(t)
         ));
         if let Some(i) = current_phase_index(t) {
             out.push_str(&format!(
-                "current phase: {}/{} {} — {}\n",
+                "当前阶段：{}/{} {} — {}\n",
                 i + 1,
                 t.phases.len(),
-                t.phases[i].name,
+                phase_cn(&t.phases[i].name),
                 phase_requirement(&t.phases[i].name)
             ));
         }
     }
     if !t.validate.is_empty() {
-        out.push_str(&format!("validate: {}\n", t.validate));
+        out.push_str(&format!("验收命令：{}\n", t.validate));
     }
     if t.criteria.is_empty() {
-        out.push_str("criteria: （无）\n");
+        out.push_str("验收标准：（无）\n");
     } else {
-        out.push_str("criteria:\n");
+        out.push_str("验收标准：\n");
         for (i, c) in t.criteria.iter().enumerate() {
             let covered = t.evidence.iter().any(|e| e.criterion == i + 1);
             out.push_str(&format!(
@@ -3611,7 +4010,7 @@ pub fn render_cursor(st: &GoalState, now: i64) -> String {
         }
     }
     out.push_str(&format!(
-        "budget: turns {}/{}, tokens {}/{}, minutes {:.1}/{}\n",
+        "预算：轮次 {}/{}，token 数 {}/{}，时长 {:.1}/{}\n",
         st.budget.turns_used,
         if st.budget.turns_max == 0 {
             "∞".into()
@@ -3702,7 +4101,7 @@ pub(crate) fn compact_prompt(st: &GoalState, now: i64) -> String {
     p.push_str(&format!(
         "任务 {}：{}（{}/{}，gate={}，validate 需连续 {} 轮）\n",
         t.id,
-        truncate_chars(&t.title, 60),
+        truncate_chars(title_without_id(t), 60),
         task_kind(t),
         task_risk(t),
         gate_for(t).label(),
@@ -3845,7 +4244,7 @@ fn continuation_prompt(st: &GoalState, now: i64) -> String {
         }
     ));
     p.push_str(&format!("总目标：{}\n", st.mission));
-    p.push_str(&format!("当前任务 {}：{}\n", t.id, t.title));
+    p.push_str(&format!("当前任务 {}：{}\n", t.id, title_without_id(t)));
     if !t.description.is_empty() {
         p.push_str(&format!(
             "任务描述：{}\n",
@@ -5805,7 +6204,7 @@ pub fn kickoff_if_pursuing_for(dir: &Path, session_id: &str) -> Option<String> {
 不要复述计划、不要询问、不要等确认。完成一条验收标准就 `vibe-goal evidence --criterion N \"…\"`，\
 全部有证据后 `vibe-goal achieve`。{docs}",
         t.id,
-        t.title,
+        title_without_id(t),
         docs = DOCS_CONVENTION_SHORT.trim_end()
     ))
 }
@@ -6948,9 +7347,8 @@ fn methodology_verdict(t: &Task) -> &'static str {
 pub fn render_review(st: &GoalState, t: &Task, dir: &Path, note: &str, now: i64) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "# 审查记录：{} {}（{}）\n\n",
-        t.id,
-        t.title,
+        "# 审查记录：{}（{}）\n\n",
+        task_label(t),
         crate::util::fmt_time(now)
     ));
     // 结论置顶：先给审查结论，再给现状（用完整中文句子说明任务性质与门控），最后才是清单与证据。
@@ -6966,11 +7364,12 @@ pub fn render_review(st: &GoalState, t: &Task, dir: &Path, note: &str, now: i64)
         let risk = task_risk(t);
         let gate = gate_for(t);
         out.push_str(&format!(
-            "这是一个{}（{}）任务，风险等级为「{}（{}）」，因此门控等级是 {}：{}。\n",
+            "这是一个{}（{}）任务，风险等级为「{}（{}）」，因此门控等级是{}（{}）：{}。\n",
             kind_cn(&kind),
             kind,
             risk_cn(&risk),
             risk,
+            gate_cn(gate),
             gate.label(),
             gate_explain(gate)
         ));
@@ -6979,17 +7378,24 @@ pub fn render_review(st: &GoalState, t: &Task, dir: &Path, note: &str, now: i64)
         } else {
             let desc = methodology_desc(&t.methodology);
             if desc.is_empty() {
-                out.push_str(&format!("任务采用 {} 方法论。\n", t.methodology));
+                out.push_str(&format!(
+                    "任务采用的方法是{}（{}）。\n",
+                    methodology_cn(&t.methodology),
+                    t.methodology
+                ));
             } else {
                 out.push_str(&format!(
-                    "任务采用的 {} 方法论是：{}。\n",
-                    t.methodology, desc
+                    "任务采用的方法是{}（{}）：{}。\n",
+                    methodology_cn(&t.methodology),
+                    t.methodology,
+                    desc
                 ));
             }
         }
         match current_phase_index(t) {
             Some(i) => out.push_str(&format!(
-                "当前进行到阶段 {}（第 {}/{} 个），任务状态是{}（{}）。\n",
+                "当前进行到「{}」阶段（{}，第 {}/{} 个），任务状态是{}（{}）。\n",
+                phase_cn(&t.phases[i].name),
                 t.phases[i].name,
                 i + 1,
                 t.phases.len(),
@@ -7100,12 +7506,12 @@ fn cmd_review(dir: &Path, rest: &[String]) -> Result<i32, String> {
 
 /// 复盘「做了什么」里每个任务的一句话结果说明（不是证据流水账）。
 fn retro_done_line(t: &Task) -> String {
-    let desc = one_line_text(&t.description, 80);
+    let desc = one_line_text(&t.description, 100);
     let desc = desc.trim_end_matches(['。', '.', '；', ';']).to_string();
     let what = if desc.is_empty() {
-        format!("- {} {}：已完成，可以直接交付使用。", t.id, t.title)
+        format!("- {}：已完成，可以直接交付使用。", task_label(t))
     } else {
-        format!("- {} {}：已完成，结果是{desc}。", t.id, t.title)
+        format!("- {}：已完成，结果是{desc}。", task_label(t))
     };
     let cov = if t.criteria.is_empty() {
         "没有显式验收标准".to_string()
@@ -7128,7 +7534,7 @@ fn retro_done_line(t: &Task) -> String {
     let how = if t.auto_achieved {
         "自动验收"
     } else {
-        "人工收尾"
+        "人工确认完成"
     };
     format!("{what}（{cov}，{val}，{how}）\n")
 }
@@ -7143,19 +7549,15 @@ fn retro_done_line(t: &Task) -> String {
 pub fn render_retro(st: &GoalState, now: i64) -> String {
     let mut out = String::new();
     out.push_str(&format!("# vibe-goal 复盘（retro）：{}\n\n", st.goal_id));
-    out.push_str(&format!("- 目标：{}\n", st.mission));
-    out.push_str(&format!(
-        "- 状态：{}（{}）\n",
-        lifecycle_cn(&st.lifecycle),
-        st.lifecycle
-    ));
+    out.push_str(&format!("- 目标：{}\n", one_line_text(&st.mission, 160)));
+    out.push_str(&format!("- 状态：{}\n", lifecycle_cn(&st.lifecycle)));
     let turns_max = if st.budget.turns_max == 0 {
         "∞".to_string()
     } else {
         st.budget.turns_max.to_string()
     };
     out.push_str(&format!(
-        "- 耗时：{:.1} 分钟；turns：{}/{}\n\n",
+        "- 耗时：{:.1} 分钟；轮次：{}/{}\n\n",
         elapsed_secs(st, now) as f64 / 60.0,
         st.budget.turns_used,
         turns_max
@@ -7181,10 +7583,9 @@ pub fn render_retro(st: &GoalState, now: i64) -> String {
     out.push_str("## 结论\n\n");
     {
         let mut c = format!(
-            "目标「{}」目前处于「{}（{}）」状态，{} 个任务里完成了 {} 个，耗时 {:.1} 分钟、用了 {}/{} 轮。",
-            st.mission,
+            "目标「{}」目前处于「{}」状态，{} 个任务里完成了 {} 个，耗时 {:.1} 分钟、用了 {}/{} 轮。",
+            one_line_text(&st.mission, 60),
             lifecycle_cn(&st.lifecycle),
-            st.lifecycle,
             st.tasks.len(),
             done.len(),
             elapsed_secs(st, now) as f64 / 60.0,
@@ -7197,7 +7598,7 @@ pub fn render_retro(st: &GoalState, now: i64) -> String {
                 blocked.len(),
                 blocked
                     .iter()
-                    .map(|t| format!("{} {}", t.id, t.title))
+                    .map(|t| task_label(t))
                     .collect::<Vec<_>>()
                     .join("、")
             ));
@@ -7249,8 +7650,9 @@ pub fn render_retro(st: &GoalState, now: i64) -> String {
     for t in &st.tasks {
         if t.status == "blocked" {
             facts.push(format!(
-                "- 任务阻塞：{} {}，原因是{}",
-                t.id, t.title, t.block_reason
+                "- 任务阻塞：{}，原因是{}",
+                task_label(t),
+                t.block_reason
             ));
         }
     }
@@ -7357,7 +7759,14 @@ pub fn render_retro(st: &GoalState, now: i64) -> String {
                 "总体判断：方法论目前看不出明显效果，记为「无明显差异」（{}）。",
                 verdicts
                     .iter()
-                    .map(|(t, v)| format!("{} 用 {} {v}", t.id, t.methodology))
+                    .map(|(t, v)| {
+                        format!(
+                            "{} 用{}（{}）{v}",
+                            t.id,
+                            methodology_cn(&t.methodology),
+                            t.methodology
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join("；")
             )
@@ -7365,18 +7774,18 @@ pub fn render_retro(st: &GoalState, now: i64) -> String {
         out.push_str(&format!("{head}\n"));
         for t in with_method.iter().take(10) {
             let v = methodology_verdict(t);
-            let phases = render_phases_line(t);
+            let phases = render_phases_line_cn(t);
             let cov = covered_criteria(t).len();
             let tot = t.criteria.len();
             let need = t.min_validate_rounds_eff();
+            let method = format!("{}（{}）", methodology_cn(&t.methodology), t.methodology);
             let reason = match v {
                 "有效" => format!(
-                    "这个任务按 {} 流程走完了全部阶段（{}），{cov}/{tot} 条验收标准有证据，validate 连续通过 {}/{need} 轮，任务已达成。",
-                    t.methodology, phases, t.validate_passes
+                    "这个任务走完了全部阶段（{}），{cov}/{tot} 条验收标准有证据，validate 连续通过 {}/{need} 轮，任务已达成。",
+                    phases, t.validate_passes
                 ),
                 "无效" => format!(
-                    "这个任务处于阻塞状态，{} 流程没能推动它完成（阶段 {}，证据 {} 条）。",
-                    t.methodology,
+                    "这个任务处于阻塞状态，没能靠这套流程推动它完成（阶段 {}，证据 {} 条）。",
                     if phases.is_empty() {
                         "无".into()
                     } else {
@@ -7385,8 +7794,7 @@ pub fn render_retro(st: &GoalState, now: i64) -> String {
                     t.evidence.len()
                 ),
                 _ => format!(
-                    "这个任务还没按 {} 流程收尾（状态{}，阶段 {}，{cov}/{tot} 条验收标准有证据，validate 连续通过 {}/{need} 轮），暂时看不出方法论是否有效。",
-                    t.methodology,
+                    "这个任务还没收尾（状态{}，阶段 {}，{cov}/{tot} 条验收标准有证据，validate 连续通过 {}/{need} 轮），暂时看不出方法论是否有效。",
                     task_status_cn(&t.status),
                     if phases.is_empty() {
                         "无".into()
@@ -7397,10 +7805,9 @@ pub fn render_retro(st: &GoalState, now: i64) -> String {
                 ),
             };
             out.push_str(&format!(
-                "- {} 用 {}（gate={}）：{}。{}\n",
+                "- {} 用{method}（{}门控）：{}。{}\n",
                 t.id,
-                t.methodology,
-                gate_for(t).label(),
+                gate_cn(gate_for(t)),
                 v,
                 reason
             ));
@@ -7415,7 +7822,7 @@ pub fn render_retro(st: &GoalState, now: i64) -> String {
         out.push_str("（无 history）\n");
     } else {
         for (k, v) in cnt.iter().take(30) {
-            out.push_str(&format!("- {k}：{v}\n"));
+            out.push_str(&format!("- {}：{v}\n", event_cn(k)));
         }
     }
     let path = docs_suggested_path(st, None, now);
@@ -7896,7 +8303,7 @@ pub fn build_audit(st: &GoalState, now: i64) -> GoalAudit {
 pub fn render_audit(a: &GoalAudit) -> String {
     let axis = |name: &str, x: &AxisAudit| -> String {
         format!(
-            "{name}: {}/{}（{}）",
+            "{name}：{}/{}（{}）",
             x.used,
             if x.max == 0 {
                 "∞".to_string()
@@ -7909,19 +8316,31 @@ pub fn render_audit(a: &GoalAudit) -> String {
         )
     };
     let mut out = String::new();
-    out.push_str(&format!("goal audit：{}（{}）\n", a.goal_id, a.lifecycle));
+    out.push_str(&format!(
+        "goal audit：{}（{}）\n",
+        a.goal_id,
+        lifecycle_cn(&a.lifecycle)
+    ));
     out.push_str(&format!(
         "  {}\n  {}\n  {}\n",
-        axis("turns", &a.turns),
-        axis("tokens", &a.tokens),
-        axis("minutes", &a.minutes)
+        axis("轮次", &a.turns),
+        axis("token 数", &a.tokens),
+        axis("时长", &a.minutes)
+    ));
+    let list = |v: &[String]| -> String {
+        if v.is_empty() {
+            "无".to_string()
+        } else {
+            v.join("、")
+        }
+    };
+    out.push_str(&format!(
+        "  统计：记录证据 {} 条；validate 失败 {} 次；上下文轮换 {} 次；连续无进展 {} 轮；自动验收任务：{}；人工确认完成任务：{}\n",
+        a.evidence_total, a.validate_failed_total, a.rotate_total, a.stall_warn_total,
+        list(&a.auto_achieved_tasks), list(&a.human_achieved_tasks),
     ));
     out.push_str(&format!(
-        "  统计：evidence {} 条；validate 失败 {} 次；rotate {} 次；连续无进展 {} 轮；auto-achieved {:?}；人工 achieve {:?}\n",
-        a.evidence_total, a.validate_failed_total, a.rotate_total, a.stall_warn_total, a.auto_achieved_tasks, a.human_achieved_tasks
-    ));
-    out.push_str(&format!(
-        "  质量摘要：证据合格率 {}%（{} 条，auto {} / human {}）；重复证据 {} 条；有效验收覆盖 {}/{}；距上次进展停滞 {} 轮\n",
+        "  质量摘要：证据合格率 {}%（{} 条，自动记录 {} 条、人工填写 {} 条）；重复证据 {} 条；有效验收覆盖 {}/{}；距上次进展停滞 {} 轮\n",
         a.evidence_quality_pct, a.evidence_total, a.auto_evidence, a.human_evidence,
         a.duplicate_evidence_total, a.valid_criteria_covered, a.criteria_total, a.turns_since_progress
     ));
@@ -7931,18 +8350,30 @@ pub fn render_audit(a: &GoalAudit) -> String {
     ));
     out.push_str("任务：\n");
     for t in &a.tasks {
+        let who = if t.auto_achieved {
+            "自动验收"
+        } else if t.status == "achieved" {
+            "人工确认完成"
+        } else {
+            ""
+        };
         out.push_str(&format!(
-            "  - {} {} [{}] {}/{}[{}] {} 阶段 {}/{} 证据 {} validate {}/{}{} {}\n",
+            "  - {} {} [{}] {} 阶段 {}/{} 证据 {} validate {}/{}{} {}\n",
             t.id,
-            t.title,
-            t.status,
-            t.kind,
-            t.risk,
-            t.gate,
-            if t.methodology == "—" {
-                ""
-            } else {
-                &t.methodology
+            strip_task_id_prefix(&t.id, &t.title),
+            task_status_cn(&t.status),
+            {
+                let m = if t.methodology.is_empty() || t.methodology == "—" {
+                    "未指定方法论".to_string()
+                } else {
+                    format!("{}（{}）", methodology_cn(&t.methodology), t.methodology)
+                };
+                format!(
+                    "{}/{}（{}门控）；{m}",
+                    kind_cn(&t.kind),
+                    risk_cn(&t.risk),
+                    gate_label_cn(&t.gate)
+                )
             },
             t.phases_passed,
             t.phases_total,
@@ -7954,13 +8385,7 @@ pub fn render_audit(a: &GoalAudit) -> String {
             } else {
                 String::new()
             },
-            if t.auto_achieved {
-                "auto"
-            } else if t.status == "achieved" {
-                "human"
-            } else {
-                ""
-            }
+            who
         ));
     }
     out
@@ -8338,7 +8763,7 @@ fn cmd_verify(dir: &Path, rest: &[String]) -> Result<i32, String> {
     println!(
         "goal verify：{} {}（{}）",
         t.id,
-        t.title,
+        title_without_id(t),
         if all_ok {
             "全部通过 ✓"
         } else {
@@ -8378,11 +8803,13 @@ fn cmd_retro(dir: &Path, rest: &[String]) -> Result<i32, String> {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建 goal 目录失败：{e}"))?;
     }
     write_atomic(&p, &text).map_err(|e| format!("写复盘失败：{e}"))?;
-    push_history(&mut st, "retro", &p.display().to_string());
-    save_state(dir, &st)?;
     if rest.iter().any(|a| a == "--print") {
+        // `--print` 只是预览：不再往 history 追加 `retro` 事件，
+        // 否则重复预览会在交付报告的过程记录里刷出一串「复盘（与上文重复，已省略）」。
         print!("{text}");
     } else {
+        push_history(&mut st, "retro", &p.display().to_string());
+        save_state(dir, &st)?;
         println!("复盘已生成：{}", p.display());
     }
     Ok(0)
@@ -10483,20 +10910,29 @@ mod tests {
         st3.lifecycle = L_ACHIEVED.into();
         let stxt = render_status(&st3, 100);
         assert!(
-            stxt.contains("[achieved/auto]"),
+            stxt.contains("[已完成·自动验收]"),
             "status 应标出自动验收：{stxt}"
         );
         let r = render_report(&st3, 100);
         assert!(r.contains("## 质量摘要"), "报告应有质量摘要段");
-        assert!(r.contains("自动验收（tag/hook）"));
+        assert!(r.contains("自动验收"), "报告应说明自动验收：{r}");
         assert!(r.contains("复核提示"), "证据持平应给复核提示");
-        assert!(r.contains("[achieved/auto]"));
+        assert!(r.contains("（已完成·自动验收）"), "{r}");
+        assert!(
+            r.contains("完成方式：自动验收"),
+            "报告应说明任务由自动验收完成：{r}"
+        );
         // 人工 achieve 的报告不标 auto
         st2.tasks[0].status = "achieved".into();
         st2.lifecycle = L_ACHIEVED.into();
         let r2 = render_report(&st2, 100);
-        assert!(r2.contains("人工 achieve") || r2.contains("—"));
-        assert!(!r2.contains("[achieved/auto]"));
+        assert!(
+            r2.contains("人工确认完成") || r2.contains("—"),
+            "人工收尾的报告不应标自动验收：{r2}"
+        );
+        assert!(!r2.contains("完成方式：自动验收"), "{r2}");
+        assert!(!r2.contains("（已完成·自动验收）"), "{r2}");
+        assert!(r2.contains("完成方式：人工确认完成"), "{r2}");
         // 4) 老 state（无 auto_achieved 字段）可反序列化
         let json = serde_json::to_string(&st2).unwrap();
         let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -11166,15 +11602,20 @@ mod tests {
         );
         assert!(
             rv.contains(
-                "这是一个缺陷修复（fix）任务，风险等级为「高（high）」，因此门控等级是 strict："
+                "这是一个缺陷修复（fix）任务，风险等级为「高（high）」，因此门控等级是严格（strict）："
             ),
             "{rv}"
         );
         assert!(
-            rv.contains("任务采用的 tdd 方法论是：红→绿→重构→审查：测试先行，先看到失败再实现。"),
+            rv.contains(
+                "任务采用的方法是测试先行（tdd）：红→绿→重构→审查：测试先行，先看到失败再实现。"
+            ),
             "{rv}"
         );
-        assert!(rv.contains("当前进行到阶段 review（第 3/3 个）"), "{rv}");
+        assert!(
+            rv.contains("当前进行到「审查」阶段（review，第 3/3 个）"),
+            "{rv}"
+        );
         assert!(rv.contains("[x] #1 c1") && rv.contains("[ ] #2 c2"));
         // 审查记录也给出文档产物位置：过程性产物留会话目录，结论进仓库归 docs/ops（fix 类）
         assert!(rv.contains("## 文档产物位置"), "{rv}");
@@ -11196,12 +11637,12 @@ mod tests {
         assert!(rt.contains("## 下次如何避免"));
         assert!(rt.contains("validate 失败不要连着重跑"));
         assert!(rt.contains("## 方法论是否有效"));
-        assert!(rt.contains("T1 用 tdd（gate=strict）"));
+        assert!(rt.contains("T1 用测试先行（tdd）（严格门控）"), "{}", rt);
         assert!(rt.contains("## 过程统计"));
         // 复盘同样给出文档产物位置（目标级归 docs/audits）
         assert!(rt.contains("## 文档产物位置"), "{rt}");
         assert!(rt.contains("docs/audits/"), "{rt}");
-        assert!(rt.contains("validate-failed：1"));
+        assert!(rt.contains("- validate 失败：1"), "{rt}");
         // 目标达成自动写 retro 后的 report：有「方法论与阶段」段 + 复盘已记录
         st.tasks[0].status = "achieved".into();
         st.tasks[0].phases[2].status = "passed".into();
@@ -11214,8 +11655,8 @@ mod tests {
         let rp = render_report(&st, 300);
         assert!(rp.contains("## 方法论与阶段"), "{}", rp);
         assert!(rp.contains(
-            "| T1 实现阶段门控 | fix/high | strict | tdd | ✓red → ✓green → ✓review | 有 |"
-        ));
+            "| T1 实现阶段门控 | 缺陷修复/高 | 严格 | 测试先行（tdd） | ✓红 → ✓绿 → ✓审查 | 有 |"
+        ), "{rp}");
         assert!(rp.contains("复盘（retro）：已记录"));
         // 收尾输出自带归档建议（T3：让 agent 不用再查约定就知道该放哪）
         assert!(
@@ -11342,7 +11783,7 @@ mod tests {
         assert!(p.contains("【预算将尽·turns】"), "{}", p);
         // render_status 也显示百分比与警告
         let s = render_status(&st, 1000);
-        assert!(s.contains("turns 9/10 90%"), "{}", s);
+        assert!(s.contains("轮次 9/10 90%"), "{}", s);
         assert!(s.contains("⚠ 预算将尽"));
     }
 
@@ -12089,7 +12530,7 @@ mod tests {
         assert!(p2.contains("【上下文将满】"), "{p2}");
         // render_status 显示 context 行与峰值
         let s = render_status(&st, 1000);
-        assert!(s.contains("context: "), "{s}");
+        assert!(s.contains("上下文："), "{s}");
         assert!(s.contains("峰值 5000 tokens"), "{s}");
         assert!(s.contains("已超阈值"), "{s}");
         // audit 效率字段
@@ -12592,7 +13033,7 @@ mod tests {
         let r = render_report(&st, 1000);
         assert!(r.contains("## 质量摘要（真实产出）"), "{r}");
         assert!(r.contains("证据合格率 100%"), "{r}");
-        assert!(r.contains("auto 1 / human 1"), "{r}");
+        assert!(r.contains("自动记录 1 条、人工填写 1 条"), "{r}");
         assert!(r.contains("有效验收覆盖 2/2"), "{r}");
     }
 
@@ -12723,13 +13164,13 @@ mod tests {
         assert_eq!(a.tasks[0].methodology, "tdd");
         let txt = render_audit(&a);
         assert!(txt.contains("goal audit：g-audit"), "{}", txt);
-        assert!(txt.contains("turns: 4/10（40%）"));
-        assert!(txt.contains("tokens: 500/1000（50%）"));
+        assert!(txt.contains("轮次：4/10（40%）"), "{}", txt);
+        assert!(txt.contains("token 数：500/1000（50%）"), "{}", txt);
         assert!(txt.contains("validate 失败 1 次"), "{}", txt);
-        assert!(txt.contains("rotate 1 次"));
+        assert!(txt.contains("上下文轮换 1 次"), "{}", txt);
         assert!(
             txt.contains(
-                "T1 实现某功能 [achieved] fix/high[strict] tdd 阶段 2/2 证据 2 validate 3/3 human"
+                "T1 实现某功能 [已完成] 缺陷修复/高（严格门控）；测试先行（tdd） 阶段 2/2 证据 2 validate 3/3 人工确认完成"
             ),
             "{}",
             txt
@@ -12742,15 +13183,15 @@ mod tests {
         // report 附录含「运行审计」段；预算数字只在「预算利用率」出现一次
         let rp = render_report(&st, 1000 + 300);
         assert!(rp.contains("### 运行审计"), "{}", rp);
-        assert!(rp.contains("turns：4/10（40%）"));
+        assert!(rp.contains("轮次：4/10（40%）"), "{}", rp);
         assert!(rp.contains("validate 失败 1"));
-        assert!(rp.contains("人工 achieve 1"));
+        assert!(rp.contains("人工确认完成 1 个"), "{}", rp);
         // 不限上限显示 ∞ / 不限
         st.budget = Budget::default();
         let a2 = build_audit(&st, 0);
         assert_eq!(a2.turns.pct, None);
         let txt2 = render_audit(&a2);
-        assert!(txt2.contains("turns: 0/∞（不限）"), "{}", txt2);
+        assert!(txt2.contains("轮次：0/∞（不限）"), "{}", txt2);
     }
 
     #[test]
@@ -15069,8 +15510,8 @@ mod tests {
         st.tasks[0].status = "achieved".into();
         let r = render_report(&st, 7200);
         assert!(r.contains("## 预算利用率"), "{r}");
-        assert!(r.contains("turns：40/100（40%）"), "{}", r);
-        assert!(r.contains("tokens：1200000/5000000（24%）"), "{}", r);
+        assert!(r.contains("轮次：40/100（40%）"), "{}", r);
+        assert!(r.contains("token 数：1200000/5000000（24%）"), "{}", r);
         assert!(r.contains("早停 60 轮（节省 60%）"), "{}", r);
         let retro = render_retro(&st, 7200);
         assert!(retro.contains("## 预算利用率"), "{retro}");
@@ -15092,7 +15533,7 @@ mod tests {
             ..Default::default()
         };
         let r = render_report(&st, 600);
-        assert!(r.contains("turns：100/100（100%）"), "{}", r);
+        assert!(r.contains("轮次：100/100（100%）"), "{}", r);
         assert!(r.contains("耗尽"), "应提示耗尽轴：{}", r);
         assert!(!r.contains("早停"), "未达成不该写早停：{r}");
     }
@@ -15246,7 +15687,7 @@ mod tests {
             !first.trim_start().starts_with('-'),
             "预算先给判断句：{first}"
         );
-        let turns = sec.find("- turns：").expect("预算段有数字行");
+        let turns = sec.find("- 轮次：").expect("预算段有数字行");
         assert!(
             sec.find(first).unwrap() < turns,
             "预算结论应在数字行之前：{sec}"
@@ -15285,7 +15726,7 @@ mod tests {
             "预算利用率只能有一处：{r}"
         );
         assert_eq!(
-            r.matches("turns：").count(),
+            r.matches("轮次：").count(),
             1,
             "三轴预算数字只能出现一处：{r}"
         );
@@ -15380,13 +15821,13 @@ mod tests {
         assert!(now_sec.contains("风险等级为「中（medium）」"), "{now_sec}");
         assert!(
             now_sec.contains(
-                "门控等级是 standard：默认强度：按标准阶段流程推进，审查和验证阶段不可跳过。"
+                "门控等级是标准（standard）：默认强度：按标准阶段流程推进，审查和验证阶段不可跳过。"
             ),
             "{now_sec}"
         );
         assert!(
             now_sec.contains(
-                "任务采用的 standard 方法论是：调研→方案→实现→自审→验证→回顾（默认，中风险任务）。"
+                "任务采用的方法是标准流程（standard）：调研→方案→实现→自审→验证→回顾（默认，中风险任务）。"
             ),
             "{now_sec}"
         );
@@ -15472,7 +15913,7 @@ mod tests {
         assert!(c < b && b < d, "复盘结论应在最前：{rt}");
         let concl = &rt[c..b];
         assert!(
-            concl.contains("目标「m」目前处于「推进中（pursuing）」状态，1 个任务里完成了 1 个"),
+            concl.contains("目标「m」目前处于「推进中」状态，1 个任务里完成了 1 个"),
             "{concl}"
         );
         assert!(
@@ -15496,7 +15937,7 @@ mod tests {
             "证据细节不该进「做了什么」：{sec}"
         );
         // 预算利用率：结论句在数字行之前
-        let turns = rt.find("- turns：").expect("预算段应有数字行");
+        let turns = rt.find("- 轮次：").expect("预算段应有数字行");
         assert!(
             b < turns && turns < d,
             "预算数字应在结论之后、做了什么之前：{rt}"
@@ -15527,10 +15968,10 @@ mod tests {
             "{msec}"
         );
         assert!(
-            msec.contains("- T1 用 standard（gate=standard）：有效。"),
+            msec.contains("- T1 用标准流程（standard）（标准门控）：有效。"),
             "{msec}"
         );
-        assert!(msec.contains("按 standard 流程走完了全部阶段"), "{msec}");
+        assert!(msec.contains("这个任务走完了全部阶段"), "{msec}");
     }
 
     #[test]
@@ -15548,7 +15989,7 @@ mod tests {
             "{rt}"
         );
         assert!(
-            rt.contains("- T1 用 debug（gate=standard）：无效。"),
+            rt.contains("- T1 用根因调试（debug）（标准门控）：无效。"),
             "{rt}"
         );
         assert!(rt.contains("这个任务处于阻塞状态"), "{rt}");
@@ -15558,11 +15999,13 @@ mod tests {
         st.tasks[0].status = "achieved".into();
         let rt = render_retro(&st, 200);
         assert!(
-            rt.contains("总体判断：方法论目前看不出明显效果，记为「无明显差异」（T1 用 standard 无明显差异）。"),
+            rt.contains(
+                "总体判断：方法论目前看不出明显效果，记为「无明显差异」（T1 用标准流程（standard）无明显差异）。"
+            ),
             "{rt}"
         );
         assert!(
-            rt.contains("- T1 用 standard（gate=standard）：无明显差异。"),
+            rt.contains("- T1 用标准流程（standard）（标准门控）：无明显差异。"),
             "{rt}"
         );
         // 完全没指定方法论
@@ -15705,5 +16148,212 @@ mod tests {
         assert!(out.contains("### 关键结果"), "{out}");
         assert!(out.contains("### 验证方式"), "{out}");
         assert!(out.contains("### 遗留风险 / 下一步"), "{out}");
+    }
+
+    #[test]
+    fn readability_helpers_cover_cn_and_no_duplicate_id() {
+        // 任务标题自带 T1 前缀时，展示用标签不重复编号
+        let mut t = task_with_criteria(1, 2);
+        t.id = "T1".into();
+        t.title = "T1 实现核心功能".into();
+        assert_eq!(title_without_id(&t), "实现核心功能");
+        assert_eq!(task_label(&t), "T1 实现核心功能");
+        assert_eq!(task_label_quoted(&t), "T1「实现核心功能」");
+        // 标题本身不含编号时保持原样
+        t.title = "实现核心功能".into();
+        assert_eq!(task_label(&t), "T1 实现核心功能");
+        // 只去掉和任务同号的 T 前缀，别的编号不误伤
+        t.title = "T2 依赖项".into();
+        assert_eq!(task_label(&t), "T1 T2 依赖项");
+        // 截断优先落在子句边界，不把词从中间切断
+        let long = "把报告改成先给结论再展开的写法，然后把过程记录和附录统一成中文，去掉英文枚举和重复编号，最后补上回归测试和文档说明，确保用户一眼能看懂";
+        let cut = one_line_text(long, 30);
+        assert_eq!(cut, "把报告改成先给结论再展开的写法…", "{cut}");
+        // 子句边界过短（不足上限一半）时改用最后一个空白，仍不硬切
+        let hard = "abcdefghijklmnopqrstuvwxyzabcdefghijkl";
+        let c2 = one_line_text(hard, 20);
+        assert!(c2.chars().count() <= 20, "{c2}");
+        let mixed = "调用了 alpha beta gamma delta epsilon zeta 参数";
+        let c3 = one_line_text(mixed, 20);
+        assert!(
+            c3.ends_with("…") && !c3.contains("eps…") && !c3.contains("delt…"),
+            "空白边界截断不应切词：{c3}"
+        );
+        // 不需要截断时原样返回第一句
+        assert_eq!(one_line_text("第一句。第二句。", 20), "第一句。");
+        // 英文枚举翻成中文
+        assert_eq!(ended_reason_cn("all tasks achieved"), "全部任务达成");
+        assert_eq!(
+            ended_reason_cn("blocked on T2: 等上游接口"),
+            "任务 T2 阻塞：等上游接口"
+        );
+        assert_eq!(
+            budget_exhausted_cn("turns", "turns 5/5, tokens 10/0, minutes 0/0"),
+            "预算耗尽，先耗尽的是轮次（轮次 5/5, token 数 10/0, 分钟 0/0）"
+        );
+        assert_eq!(axis_cn("tokens"), "token 数");
+        assert_eq!(event_cn("task-achieved(auto)"), "任务自动验收");
+        assert_eq!(event_cn("rotate"), "上下文轮换");
+    }
+
+    #[test]
+    fn rendered_docs_have_no_duplicate_ids_or_english_enums() {
+        let mut st = state_with(task_with_criteria(1, 2));
+        st.tasks[0].id = "T1".into();
+        st.tasks[0].title = "T1 实现核心功能".into();
+        st.tasks[0].methodology = "standard".into();
+        st.tasks[0].status = "achieved".into();
+        st.tasks[0].auto_achieved = true;
+        st.tasks[0].validate_passes = 2;
+        st.lifecycle = L_ACHIEVED.into();
+        st.ended_reason = Some("all tasks achieved".into());
+        st.tasks[0].evidence.push(Evidence {
+            ts: 1,
+            criterion: 1,
+            note: "src/x.rs:1 cargo test 通过".into(),
+            auto: false,
+        });
+        st.tasks[0].evidence.push(Evidence {
+            ts: 2,
+            criterion: 2,
+            note: "src/x.rs:2 cargo test 通过".into(),
+            auto: true,
+        });
+        st.history.push(HistoryEntry {
+            ts: 1,
+            event: "task-achieved(auto)".into(),
+            note: "T1".into(),
+        });
+        let now = 1_700_000_000;
+        let r = render_report(&st, now);
+        let rt = render_retro(&st, now);
+        let a = render_audit(&build_audit(&st, now));
+        for (name, txt) in [("report", &r), ("retro", &rt), ("audit", &a)] {
+            assert!(!txt.contains("T1 T1"), "{name} 出现重复编号：{txt}");
+            assert!(
+                !txt.contains("all tasks achieved"),
+                "{name} 泄露英文结束原因：{txt}"
+            );
+            assert!(
+                !txt.contains("auto 1 / human"),
+                "{name} 仍有英文 auto/human：{txt}"
+            );
+            assert!(
+                !txt.contains("人工 achieve"),
+                "{name} 仍有英文 achieve：{txt}"
+            );
+        }
+        // 报告与复盘里自动验收用中文说法
+        // 报告与复盘里自动验收用中文说法
+        assert!(r.contains("自动验收"), "{r}");
+        let top: Vec<&str> = r.lines().take(8).collect();
+        assert!(
+            top.iter().any(|l| l.contains("结束原因：全部任务达成")),
+            "报告头部应把结束原因翻成中文：{top:?}"
+        );
+        assert!(rt.contains("状态"), "{rt}");
+        // 审计统计行用中文「上下文轮换」
+        assert!(
+            a.contains("上下文轮换 1 次") || a.contains("上下文轮换 0 次"),
+            "{a}"
+        );
+        assert!(!a.contains("rotate 1 次"), "{a}");
+    }
+
+    #[test]
+    fn history_notes_and_status_are_human_readable() {
+        // 过程记录里的内部格式（英文阶段名/绝对路径/c1）都要翻成中文说法
+        let mut st = state_with(task_with_criteria(1, 2));
+        st.session_id = "sid-cn-1".into();
+        st.history.push(HistoryEntry {
+            ts: 1,
+            event: "phase-passed".into(),
+            note: "T2 implement -> review".into(),
+        });
+        st.history.push(HistoryEntry {
+            ts: 2,
+            event: "phase-passed".into(),
+            note: "T2 retro -> done".into(),
+        });
+        st.history.push(HistoryEntry {
+            ts: 3,
+            event: "retro".into(),
+            note: "/home/someone/proj/.vibe-anchor/goal/sessions/sid-cn-1/retro.md".into(),
+        });
+        st.history.push(HistoryEntry {
+            ts: 4,
+            event: "evidence".into(),
+            note: "T2 c2: src/x.rs:1 cargo test 通过".into(),
+        });
+        st.history.push(HistoryEntry {
+            ts: 5,
+            event: "validate-passed".into(),
+            note: "T3（连续 1 轮）自动记 c1：cargo test 通过".into(),
+        });
+        st.history.push(HistoryEntry {
+            ts: 6,
+            event: "review".into(),
+            note: "T4: approve：T4 文档已更新".into(),
+        });
+        st.history.push(HistoryEntry {
+            ts: 7,
+            event: "review".into(),
+            note: "T1: （auto）goal finish 自动生成审查产物".into(),
+        });
+        st.history.push(HistoryEntry {
+            ts: 8,
+            event: "phase-skipped".into(),
+            note: "T2 verify: 低风险跳过".into(),
+        });
+        let now = 1_700_000_000;
+        let r = render_report(&st, now);
+        for bad in [
+            "implement -> review",
+            "retro -> done",
+            "/home/someone",
+            "c2:",
+            "自动记 c1",
+            "（auto）",
+            "verify: ",
+        ] {
+            assert!(!r.contains(bad), "过程记录仍有内部格式 {bad:?}：{r}");
+        }
+        assert!(r.contains("实现 → 审查"), "{r}");
+        assert!(r.contains("回顾 → 全部完成"), "{r}");
+        assert!(
+            r.contains(".vibe-anchor/goal/sessions/sid-cn-1/retro.md"),
+            "{r}"
+        );
+        assert!(r.contains("第 2 条验收标准"), "{r}");
+        assert!(r.contains("T4：approve：T4 文档已更新"), "{r}");
+        assert!(r.contains("跳过验证阶段，原因：低风险跳过"), "{r}");
+
+        // status 里的阶段进度用中文，当前任务不用英文 cursor:
+        let s = render_status(&st, now);
+        assert!(!s.contains("✓research"), "status 阶段仍是英文：{s}");
+        assert!(!s.contains("✓implement"), "status 阶段仍是英文：{s}");
+        assert!(!s.contains("cursor:"), "status 仍有英文 cursor：{s}");
+        assert!(s.contains("当前任务：T1"), "{s}");
+        // 复盘里人工完成方式与报告一致
+        let mut st2 = state_with(task_with_criteria(1, 2));
+        st2.tasks[0].status = "achieved".into();
+        st2.tasks[0].auto_achieved = false;
+        let rt = render_retro(&st2, now);
+        assert!(!rt.contains("人工收尾"), "复盘仍写人工收尾：{rt}");
+        assert!(rt.contains("人工确认完成"), "{rt}");
+    }
+
+    #[test]
+    fn docs_suggested_path_does_not_repeat_task_id_for_cn_title() {
+        let st = state_with(task_with_criteria(1, 2));
+        let mut t = task_with_criteria(2, 2);
+        t.id = "T4".into();
+        t.kind = "docs".into();
+        t.title = "T4 文档更新：把可读性指南同步为最终实现".into();
+        let p = docs_suggested_path(&st, Some(&t), 100);
+        assert!(
+            p.starts_with("docs/guides/") && p.ends_with("-t4.md"),
+            "{p}"
+        );
     }
 }
