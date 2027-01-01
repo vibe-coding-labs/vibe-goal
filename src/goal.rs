@@ -477,6 +477,93 @@ pub fn evidence_fingerprint(note: &str) -> String {
         .collect()
 }
 
+/// 渲染证据/过程记录时的通用可读性格式化：把一整段挤在单行的长文本按换行与中文句末
+/// 标点（。；！？）拆成多行；总长超过 `max_chars` 时在句子边界截断并注明原文位置，
+/// 避免 report 里出现「一行几百字没有换行、同一个长证据贴两遍」。
+///
+/// 返回的每一行已带 `indent` 前缀（第一行由调用方负责加 `- 证据：` 之类前缀时传空
+/// indent）；空/纯空白输入返回空 Vec，由调用方用占位兜底。截断时文本末尾追加
+/// `…（已截断，全文见 state.json 原始记录）`。
+pub fn format_evidence_lines(note: &str, max_chars: usize, indent: &str) -> Vec<String> {
+    let raw = note.trim();
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let max_chars = max_chars.max(24);
+    // 先按换行拆段，再按中文句末标点拆句（保留标点）；代码围栏 ` ``` ` 内原样保留。
+    let mut pieces: Vec<String> = Vec::new();
+    let mut in_fence = false;
+    for seg in raw.replace("\r\n", "\n").replace('\r', "\n").lines() {
+        let line = seg.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("```") {
+            in_fence = !in_fence;
+            pieces.push(line.to_string());
+            continue;
+        }
+        if in_fence {
+            pieces.push(line.to_string());
+            continue;
+        }
+        let mut cur = String::new();
+        for ch in line.chars() {
+            cur.push(ch);
+            if matches!(ch, '。' | '；' | '！' | '？' | ';') {
+                let t = cur.trim();
+                if !t.is_empty() {
+                    pieces.push(t.to_string());
+                }
+                cur.clear();
+            }
+        }
+        let t = cur.trim();
+        if !t.is_empty() {
+            pieces.push(t.to_string());
+        }
+    }
+    const SUFFIX: &str = "…（已截断，全文见 state.json 原始记录）";
+    let mut out: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    let mut truncated = false;
+    for (i, piece) in pieces.iter().enumerate() {
+        let plen = piece.chars().count();
+        let sep = if i == 0 { 0 } else { 1 }; // 纯计数时的分隔估算
+        if used + plen + sep <= max_chars {
+            out.push(format!("{indent}{piece}"));
+            used += plen + sep;
+        } else {
+            // 放不下：若还剩空间则在本句内截断，否则直接省略剩余句子
+            let remain = max_chars.saturating_sub(used + sep);
+            if remain >= 8 {
+                let mut t: String = piece.chars().take(remain.saturating_sub(1)).collect();
+                t.push('…');
+                out.push(format!("{indent}{t}"));
+            }
+            truncated = true;
+            break;
+        }
+    }
+    if truncated {
+        out.push(format!("{indent}{SUFFIX}"));
+    }
+    out
+}
+
+/// 同任务内按 `evidence_fingerprint` 去重证据（保留首次出现；空指纹原样保留，避免误合并）。
+pub fn dedup_evidence_notes<'a>(notes: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for n in notes {
+        let fp = evidence_fingerprint(n);
+        if fp.is_empty() || seen.insert(fp) {
+            out.push(n);
+        }
+    }
+    out
+}
+
 /// 证据查重：同一任务内相同/近乎相同的证据（同一 criterion 或跨 criterion 复贴同一句）不允许重复。
 pub fn duplicate_evidence(t: &Task, criterion: usize, note: &str) -> Option<String> {
     let fp = evidence_fingerprint(note);
@@ -2196,6 +2283,124 @@ pub fn stop_advice_line(st: &GoalState, now: i64) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 /// 生成交付报告（Markdown）：目标、任务、每条验收标准与证据、validate、耗时、history 摘要。
+/// 质量统计（report 的「结论与现状」与「质量摘要（真实产出）」共用，避免两处口径不一致）。
+struct QualityStats {
+    ev_total: usize,
+    ev_ok: usize,
+    auto_ev: usize,
+    dup: usize,
+    cov: usize,
+    crit: usize,
+}
+
+fn quality_stats(st: &GoalState) -> QualityStats {
+    let ev_total: usize = st.tasks.iter().map(|t| t.evidence.len()).sum();
+    let ev_ok: usize = st
+        .tasks
+        .iter()
+        .flat_map(|t| t.evidence.iter())
+        .filter(|e| evidence_quality(&e.note).is_ok())
+        .count();
+    let auto_ev = st
+        .tasks
+        .iter()
+        .flat_map(|t| t.evidence.iter())
+        .filter(|e| e.auto)
+        .count();
+    let mut fps = std::collections::HashSet::new();
+    let dup = st
+        .tasks
+        .iter()
+        .flat_map(|t| t.evidence.iter())
+        .filter(|e| {
+            let fp = evidence_fingerprint(&e.note);
+            !fp.is_empty() && !fps.insert(fp)
+        })
+        .count();
+    let cov = st
+        .tasks
+        .iter()
+        .map(|t| covered_criteria(t).len())
+        .sum::<usize>();
+    let crit: usize = st.tasks.iter().map(|t| t.criteria.len()).sum();
+    QualityStats {
+        ev_total,
+        ev_ok,
+        auto_ev,
+        dup,
+        cov,
+        crit,
+    }
+}
+
+/// 表格/行内标题截断：只有超过 `max_chars` 才截断并加省略号，避免出现半截词。
+fn truncate_title(title: &str, max_chars: usize) -> String {
+    if title.chars().count() <= max_chars {
+        title.to_string()
+    } else {
+        format!("{}…", title.chars().take(max_chars).collect::<String>())
+    }
+}
+
+/// 渲染一个证据列表项：首行带前缀（如 `- 证据：`），其余行为缩进续行；空 note 输出占位。
+fn push_evidence_item(
+    out: &mut String,
+    prefix: &str,
+    note: &str,
+    max_chars: usize,
+    cont_indent: &str,
+    empty: &str,
+) {
+    let lines = format_evidence_lines(note, max_chars, "");
+    if lines.is_empty() {
+        out.push_str(&format!("{prefix}{empty}\n"));
+        return;
+    }
+    out.push_str(&format!("{prefix}{}\n", lines[0]));
+    for l in &lines[1..] {
+        out.push_str(&format!("{cont_indent}{l}\n"));
+    }
+}
+
+/// 验收自检未通过项：每任务一条「T1: ["✗ validate：..."]」，用于报告结论前置段。
+fn selfcheck_failures(st: &GoalState) -> Vec<(String, Vec<String>)> {
+    st.tasks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| {
+            let fails: Vec<String> = static_verify_checks(st, i)
+                .into_iter()
+                .filter(|it| !it.pass)
+                .map(|it| {
+                    if it.detail.is_empty() {
+                        format!("✗ {}", it.name)
+                    } else {
+                        format!("✗ {}：{}", it.name, truncate_title(&it.detail, 60))
+                    }
+                })
+                .collect();
+            if fails.is_empty() {
+                None
+            } else {
+                Some((t.id.clone(), fails))
+            }
+        })
+        .collect()
+}
+
+/// 自动验收且证据偏少的任务（复核提示 / 报告建议共用）。
+fn weak_evidence_tasks(st: &GoalState) -> Vec<String> {
+    st.tasks
+        .iter()
+        .filter(|t| {
+            t.status == "achieved"
+                && !t.criteria.is_empty()
+                && t.evidence.iter().filter(|e| e.criterion >= 1).count() <= t.criteria.len()
+        })
+        .map(|t| t.id.clone())
+        .collect()
+}
+
 pub fn render_report(st: &GoalState, now: i64) -> String {
     let mut out = String::new();
     out.push_str(&format!("# vibe-goal 交付报告：{}\n\n", st.goal_id));
@@ -2223,15 +2428,121 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
     ));
     let done = st.tasks.iter().filter(|t| t.status == "achieved").count();
     out.push_str(&format!("- 任务：{}/{} 完成\n\n", done, st.tasks.len()));
+
+    let q = quality_stats(st);
+    let q_pct = (q.ev_ok * 100).checked_div(q.ev_total).unwrap_or(100);
+    let failures = selfcheck_failures(st);
+    let weak = weak_evidence_tasks(st);
+
+    // 结论与现状：最关键的结论放最前；事实（可复核）与推断（判断/建议）逐条标注分开。
+    out.push_str("## 结论与现状（一眼看懂）\n\n");
+    {
+        let auto_ah = st
+            .tasks
+            .iter()
+            .filter(|t| t.status == "achieved" && t.auto_achieved)
+            .count();
+        let human_ah = st
+            .tasks
+            .iter()
+            .filter(|t| t.status == "achieved" && !t.auto_achieved)
+            .count();
+        out.push_str(&format!(
+            "- 事实：状态 {}；任务 {}/{} 完成（自动验收 {} / 人工 achieve {}）。\n",
+            st.lifecycle,
+            done,
+            st.tasks.len(),
+            auto_ah,
+            human_ah
+        ));
+        let rest: Vec<String> = st
+            .tasks
+            .iter()
+            .filter(|t| t.status != "achieved")
+            .map(|t| {
+                if t.status == "blocked" && !t.block_reason.is_empty() {
+                    format!("{} {} 阻塞（{}）", t.id, t.title, t.block_reason)
+                } else {
+                    format!("{} {}（{}）", t.id, t.title, t.status)
+                }
+            })
+            .collect();
+        if rest.is_empty() {
+            out.push_str("- 事实：未完成或阻塞：（无）\n");
+        } else {
+            out.push_str(&format!("- 事实：未完成或阻塞：{}\n", rest.join("；")));
+        }
+        out.push_str(&format!(
+            "- 事实：真实产出：证据合格率 {}%（{} 条；auto {} / human {}）；重复证据 {} 条；有效验收覆盖 {}/{}；距上次进展停滞 {} 轮。\n",
+            q_pct,
+            q.ev_total,
+            q.auto_ev,
+            q.ev_total.saturating_sub(q.auto_ev),
+            q.dup,
+            q.cov,
+            q.crit,
+            st.turns_since_progress
+        ));
+        if failures.is_empty() {
+            out.push_str(&format!(
+                "- 事实：验收自检：{}/{} 个任务全部通过（阶段 / 证据 / validate / strict）。\n",
+                st.tasks.len(),
+                st.tasks.len()
+            ));
+        } else {
+            out.push_str(&format!(
+                "- 事实：验收自检：{}/{} 个任务通过；未通过：{}。\n",
+                st.tasks.len().saturating_sub(failures.len()),
+                st.tasks.len(),
+                failures
+                    .iter()
+                    .map(|(id, fs)| format!("{id} {}", fs.join("、")))
+                    .collect::<Vec<_>>()
+                    .join("；")
+            ));
+        }
+        let blocked = st.tasks.iter().filter(|t| t.status == "blocked").count();
+        let advice = if st.lifecycle == L_ACHIEVED {
+            if failures.is_empty() {
+                "交付完成：按文末「文档产物位置」归档结论；复核提示列出的任务可抽查证据是否落到可复核锚点。".to_string()
+            } else {
+                format!(
+                    "状态已是 achieved，但验收自检仍有 {} 个任务未通过：交付前先核对原因。",
+                    failures.len()
+                )
+            }
+        } else if blocked > 0 {
+            "存在阻塞任务：先解开阻塞原因，再按续跑提示推进其余任务。".to_string()
+        } else if st.lifecycle == L_BUDGET || st.lifecycle == L_UNMET {
+            "预算耗尽或目标未达成：可 `goal extend` 追加预算，或收窄范围后重新推进。".to_string()
+        } else {
+            "仍在推进：按续跑提示继续当前任务，证据齐后执行 finish 收尾。".to_string()
+        };
+        let extra = if weak.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "（复核提示：{} 的证据条数与标准持平，建议抽查。）",
+                weak.join("、")
+            )
+        };
+        out.push_str(&format!(
+            "- 推断（判断与建议，不是事实）：{advice}{extra}\n\n"
+        ));
+    }
+
+    // 预算利用率：结论先行，数字明细在后。
     {
         let (_, lines, verdict) = budget_efficiency_lines(st, now);
         out.push_str("## 预算利用率\n\n");
+        out.push_str(&format!("- 结论：{verdict}\n"));
         for l in &lines {
             out.push_str(l);
             out.push('\n');
         }
-        out.push_str(&format!("\n结论：{verdict}\n\n"));
+        out.push('\n');
     }
+
     for (i, t) in st.tasks.iter().enumerate() {
         let mark = match t.status.as_str() {
             "achieved" => "✓",
@@ -2272,77 +2583,79 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
                     n,
                     c
                 ));
-                for e in evs {
-                    out.push_str(&format!("    - 证据：{}\n", e.note));
+                let notes: Vec<&str> = evs.iter().map(|e| e.note.as_str()).collect();
+                let uniq = dedup_evidence_notes(notes.iter().copied());
+                let skipped = notes.len() - uniq.len();
+                for note in uniq {
+                    push_evidence_item(&mut out, "    - 证据：", note, 240, "      ", "（空）");
+                }
+                if skipped > 0 {
+                    out.push_str(&format!("    - （另有 {skipped} 条重复证据已省略）\n"));
                 }
             }
         }
         out.push('\n');
     }
-    // 质量摘要：证据合格率/重复/auto-human/有效覆盖
-    {
-        let ev_total: usize = st.tasks.iter().map(|t| t.evidence.len()).sum();
-        let ev_ok: usize = st
-            .tasks
-            .iter()
-            .flat_map(|t| t.evidence.iter())
-            .filter(|e| evidence_quality(&e.note).is_ok())
-            .count();
-        let auto_ev = st
-            .tasks
-            .iter()
-            .flat_map(|t| t.evidence.iter())
-            .filter(|e| e.auto)
-            .count();
-        let mut fps = std::collections::HashSet::new();
-        let dup = st
-            .tasks
-            .iter()
-            .flat_map(|t| t.evidence.iter())
-            .filter(|e| {
-                let fp = evidence_fingerprint(&e.note);
-                !fp.is_empty() && !fps.insert(fp)
-            })
-            .count();
-        let pct = if ev_total == 0 {
-            100
-        } else {
-            ev_ok * 100 / ev_total
-        };
-        let cov = st
-            .tasks
-            .iter()
-            .map(|t| covered_criteria(t).len())
-            .sum::<usize>();
-        let crit: usize = st.tasks.iter().map(|t| t.criteria.len()).sum();
-        out.push_str("## 质量摘要（真实产出）\n\n");
-        out.push_str(&format!(
-            "- 证据合格率 {}%（{} 条；auto {} / human {}）；重复证据 {} 条；有效验收覆盖 {}/{}；距上次进展停滞 {} 轮\n\n",
-            pct, ev_total, auto_ev, ev_total.saturating_sub(auto_ev), dup, cov, crit, st.turns_since_progress
-        ));
-    }
-    // 验收自检：每任务的阶段/证据/validate/strict 状态（不改状态、纯函数化；磁盘相关的 review 检查在 `goal verify`）
+
+    // 质量摘要（真实产出）：证据合格率/重复/auto-human/有效覆盖
+    out.push_str("## 质量摘要（真实产出）\n\n");
+    out.push_str(&format!(
+        "- 证据合格率 {}%（{} 条；auto {} / human {}）；重复证据 {} 条；有效验收覆盖 {}/{}；距上次进展停滞 {} 轮\n\n",
+        q_pct,
+        q.ev_total,
+        q.auto_ev,
+        q.ev_total.saturating_sub(q.auto_ev),
+        q.dup,
+        q.cov,
+        q.crit,
+        st.turns_since_progress
+    ));
+
+    // 验收自检：每任务一行摘要 + 逐项状态（不改状态、纯函数化；磁盘相关的 review 检查在 `goal verify`）
     out.push_str("## 验收自检\n\n");
     for (i, t) in st.tasks.iter().enumerate() {
         let items = static_verify_checks(st, i);
-        out.push_str(&format!(
-            "- {} {}：{}\n",
-            t.id,
-            t.title.chars().take(30).collect::<String>(),
-            items
-                .iter()
-                .map(|it| format!(
-                    "{} {} {}",
-                    if it.pass { "✓" } else { "✗" },
-                    it.name,
-                    if it.pass { "" } else { "—" }
-                ))
-                .collect::<Vec<_>>()
-                .join(" | ")
-                .trim_end_matches(" —")
-        ));
+        let failed: Vec<String> = items
+            .iter()
+            .filter(|it| !it.pass)
+            .map(|it| {
+                if it.detail.is_empty() {
+                    format!("✗ {}", it.name)
+                } else {
+                    format!("✗ {}：{}", it.name, truncate_title(&it.detail, 60))
+                }
+            })
+            .collect();
+        let passed = items.len() - failed.len();
+        let ok_list = items
+            .iter()
+            .filter(|it| it.pass)
+            .map(|it| format!("✓ {}", it.name))
+            .collect::<Vec<_>>()
+            .join("、");
+        if failed.is_empty() {
+            out.push_str(&format!(
+                "- {} {}：{}/{} 通过（{}）\n",
+                t.id,
+                t.title,
+                passed,
+                items.len(),
+                ok_list
+            ));
+        } else {
+            out.push_str(&format!(
+                "- {} {}：{}/{} 通过（{}；未通过：{}）\n",
+                t.id,
+                t.title,
+                passed,
+                items.len(),
+                ok_list,
+                failed.join("；")
+            ));
+        }
     }
     out.push('\n');
+
     // 方法论与阶段：每任务的方法论/分级/阶段完成情况 + 审查/复盘产物状态
     out.push_str("## 方法论与阶段\n\n");
     out.push_str(
@@ -2358,7 +2671,7 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
         out.push_str(&format!(
             "| {} {} | {}/{} | {} | {} | {} | {} |\n",
             t.id,
-            t.title.chars().take(24).collect::<String>(),
+            truncate_title(&t.title, 40),
             task_kind(t),
             task_risk(t),
             gate_for(t).label(),
@@ -2380,6 +2693,7 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
             "未生成（可用 `goal retro`）".to_string()
         }
     ));
+
     // 预算与运行审计：三轴预算利用率 + 过程事件统计 + 完成方式
     out.push_str("## 预算与运行审计\n\n");
     {
@@ -2439,8 +2753,9 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
             if done_cnt == 0 { 0 } else { st.budget.tokens_used / done_cnt as u64 },
         ));
     }
-    // 质量摘要：每任务标准覆盖、validate 轮数、证据条数、人工/自动完成
-    out.push_str("## 质量摘要\n\n");
+
+    // 任务明细：每任务标准覆盖、validate 轮数、证据条数、人工/自动完成
+    out.push_str("## 任务明细（每任务完成情况）\n\n");
     out.push_str(
         "| 任务 | 状态 | 验收覆盖 | 证据条 | validate | 完成方式 |\n|---|---|---|---|---|---|\n",
     );
@@ -2467,7 +2782,7 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
         out.push_str(&format!(
             "| {} {} | {} | {} | {} | {} | {} |\n",
             t.id,
-            t.title.chars().take(30).collect::<String>(),
+            truncate_title(&t.title, 40),
             t.status,
             cov,
             t.evidence.len(),
@@ -2476,16 +2791,6 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
         ));
     }
     // 自动验收且证据偏少的任务给出复核提示
-    let weak: Vec<String> = st
-        .tasks
-        .iter()
-        .filter(|t| {
-            t.status == "achieved"
-                && !t.criteria.is_empty()
-                && t.evidence.iter().filter(|e| e.criterion >= 1).count() <= t.criteria.len()
-        })
-        .map(|t| t.id.clone())
-        .collect();
     if !weak.is_empty() {
         out.push_str(&format!(
             "\n> 复核提示：{} 的验收证据与标准条数持平（无冗余证据），建议抽查是否每条都落到可复核锚点。\n",
@@ -2493,15 +2798,45 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
         ));
     }
     out.push('\n');
-    // history 摘要（最近 30 条）
+
+    // history 摘要（最近 30 条）：长 note 限长换行，重复 note 去重
     out.push_str("## 过程记录（最近 30 条）\n\n");
-    for h in st.history.iter().rev().take(30).rev() {
-        out.push_str(&format!(
-            "- {} `{}` {}\n",
-            crate::util::fmt_time(h.ts),
-            h.event,
-            h.note
-        ));
+    {
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for h in st.history.iter().rev().take(30).rev() {
+            let fp = evidence_fingerprint(&h.note);
+            if !fp.is_empty() && !seen.insert(fp) {
+                out.push_str(&format!(
+                    "- {} `{}` （与上文重复，已省略）\n",
+                    crate::util::fmt_time(h.ts),
+                    h.event
+                ));
+                continue;
+            }
+            let limit = if h.event.starts_with("evidence") {
+                120
+            } else {
+                200
+            };
+            let lines = format_evidence_lines(&h.note, limit, "");
+            if lines.is_empty() {
+                out.push_str(&format!(
+                    "- {} `{}`\n",
+                    crate::util::fmt_time(h.ts),
+                    h.event
+                ));
+            } else {
+                out.push_str(&format!(
+                    "- {} `{}` {}\n",
+                    crate::util::fmt_time(h.ts),
+                    h.event,
+                    lines[0]
+                ));
+                for l in &lines[1..] {
+                    out.push_str(&format!("  {l}\n"));
+                }
+            }
+        }
     }
     let path = docs_suggested_path(st, None, now);
     out.push_str(&docs_placement_lines(false, &path));
@@ -6322,6 +6657,14 @@ pub fn render_review(st: &GoalState, t: &Task, dir: &Path, note: &str, now: i64)
         t.title,
         crate::util::fmt_time(now)
     ));
+    // 结论置顶：先给审查结论，再给现状（事实），最后才是清单与证据。
+    out.push_str("## 结论\n\n");
+    if !note.trim().is_empty() {
+        out.push_str(&format!("- 审查结论：{}\n\n", note.trim()));
+    } else {
+        out.push_str("- 审查结论：（待填：approve / needs-change + 说明）\n\n");
+    }
+    out.push_str("## 现状（事实）\n\n");
     out.push_str(&format!(
         "- 方法论：{}；kind={} risk={} → gate={}\n",
         if t.methodology.is_empty() {
@@ -6341,11 +6684,7 @@ pub fn render_review(st: &GoalState, t: &Task, dir: &Path, note: &str, now: i64)
             t.phases.len()
         ));
     }
-    if !note.trim().is_empty() {
-        out.push_str(&format!("- 审查结论：{}\n", note.trim()));
-    } else {
-        out.push_str("- 审查结论：（待填：approve / needs-change + 说明）\n");
-    }
+    out.push_str(&format!("- 任务状态：{}\n", t.status));
     out.push_str(&format!("- 生成时间：{}\n\n", crate::util::fmt_time(now)));
     out.push_str("## 改动摘要（git）\n\n");
     match worktree_fingerprint(dir) {
@@ -6380,14 +6719,27 @@ pub fn render_review(st: &GoalState, t: &Task, dir: &Path, note: &str, now: i64)
                 n,
                 c
             ));
-            for e in evs {
-                out.push_str(&format!(
-                    "  - 证据：{}\n",
-                    e.chars().take(300).collect::<String>()
-                ));
+            let uniq = dedup_evidence_notes(evs.iter().copied());
+            let skipped = evs.len() - uniq.len();
+            for e in uniq {
+                push_evidence_item(&mut out, "  - 证据：", e, 300, "    ", "（空）");
+            }
+            if skipped > 0 {
+                out.push_str(&format!("  - （另有 {skipped} 条重复证据已省略）\n"));
             }
         }
     }
+    let covered = covered_criteria(t).len();
+    let total = t.criteria.len();
+    out.push_str("\n## 事实与推断（审查参考）\n\n");
+    out.push_str(&format!(
+        "- 事实：验收覆盖 {covered}/{total}；证据 {} 条；validate 连续通过 {} 轮。\n",
+        t.evidence.len(),
+        t.validate_passes
+    ));
+    out.push_str(
+        "- 推断（待人工确认，不是事实）[推断]：清单逐项为未勾选状态，是否通过以人工审查结论为准；高风险项请对照上方清单确认回滚点。\n",
+    );
     out.push_str("\n> 审查发现问题时不要 approve；修完再重新 `goal review`。\n");
     let path = docs_suggested_path(st, Some(t), now);
     out.push_str(&docs_placement_lines(true, &path));
@@ -6426,7 +6778,8 @@ fn cmd_review(dir: &Path, rest: &[String]) -> Result<i32, String> {
 }
 
 /// 复盘条目（从 history/任务里提炼）：
-/// - 做了什么：已完成任务 + 证据摘要
+/// - 结论与现状：先给结论；事实（完成数/预算/失败记录）与推断（卡点原因与建议）分开
+/// - 做了什么：已完成任务 + 证据摘要（限长换行、同任务重复去重）
 /// - 卡在哪：blocked 任务/停滞/history 里的 validate-failed/auto-paused/rotate
 /// - 下次如何避免：基于停滞/失败记录的改进建议（按方法论给出）
 pub fn render_retro(st: &GoalState, now: i64) -> String {
@@ -6444,16 +6797,69 @@ pub fn render_retro(st: &GoalState, now: i64) -> String {
             st.budget.turns_max.to_string()
         }
     ));
+    let done: Vec<&Task> = st.tasks.iter().filter(|t| t.status == "achieved").collect();
+    let blocked: Vec<&Task> = st.tasks.iter().filter(|t| t.status == "blocked").collect();
+    let had_fail = st.history.iter().any(|h| h.event == "validate-failed");
+    let had_rotate = st.history.iter().any(|h| h.event == "rotate");
+    let had_stall = st.history.iter().any(|h| h.event == "auto-paused");
+
+    out.push_str("## 结论与现状（一眼看懂）\n\n");
+    out.push_str(&format!(
+        "- 事实：状态 {}；任务 {}/{} 完成（achieved {} / blocked {}）。\n",
+        st.lifecycle,
+        done.len(),
+        st.tasks.len(),
+        done.len(),
+        blocked.len()
+    ));
+    out.push_str(&format!(
+        "- 事实：validate 失败 {} 次；上下文溢出 rotate {} 次；长时间无进展自动暂停 {} 次。\n",
+        st.history
+            .iter()
+            .filter(|h| h.event == "validate-failed")
+            .count(),
+        st.history.iter().filter(|h| h.event == "rotate").count(),
+        st.history
+            .iter()
+            .filter(|h| h.event == "auto-paused")
+            .count()
+    ));
+    let mut inferred: Vec<String> = Vec::new();
+    if had_fail {
+        inferred
+            .push("validate 失败过：说明测试/构建曾红过，需回看失败轮的处理是否彻底".to_string());
+    }
+    if had_rotate {
+        inferred.push("发生过 rotate：上下文曾接近上限，任务粒度或中途落盘可再优化".to_string());
+    }
+    if had_stall {
+        inferred.push("发生过自动暂停：曾连续多轮无进展，可能是方案不对或任务过大".to_string());
+    }
+    if blocked.is_empty() && inferred.is_empty() {
+        out.push_str("- 推断（判断与建议，不是事实）：流程顺畅，未观察到卡点。\n\n");
+    } else {
+        out.push_str(&format!(
+            "- 推断（判断与建议，不是事实）：{}。\n\n",
+            if inferred.is_empty() {
+                "存在阻塞任务，需先解阻".to_string()
+            } else {
+                inferred.join("；")
+            }
+        ));
+    }
+
+    // 预算利用率：结论先行，数字明细在后。
     {
         let (_, lines, verdict) = budget_efficiency_lines(st, now);
         out.push_str("## 预算利用率\n\n");
+        out.push_str(&format!("- 结论：{verdict}\n"));
         for l in &lines {
             out.push_str(l);
             out.push('\n');
         }
-        out.push_str(&format!("\n结论：{verdict}\n\n"));
+        out.push('\n');
     }
-    let done: Vec<&Task> = st.tasks.iter().filter(|t| t.status == "achieved").collect();
+
     out.push_str("## 做了什么\n\n");
     if done.is_empty() {
         out.push_str("（还没有完成的任务）\n");
@@ -6471,46 +6877,61 @@ pub fn render_retro(st: &GoalState, now: i64) -> String {
                 gate_for(t).label(),
                 render_phases_line(t)
             ));
-            for e in t.evidence.iter().rev().take(1) {
-                out.push_str(&format!(
-                    "  - 关键证据：{}\n",
-                    e.note.chars().take(240).collect::<String>()
-                ));
+            // 关键证据：取最近一条非重复证据，按可读性限长换行
+            let notes: Vec<&str> = t.evidence.iter().rev().map(|e| e.note.as_str()).collect();
+            if let Some(e) = dedup_evidence_notes(notes.iter().copied()).first() {
+                push_evidence_item(&mut out, "  - 关键证据：", e, 240, "    ", "（空）");
             }
         }
     }
     out.push_str("\n## 卡在哪\n\n");
-    let mut stuck: Vec<String> = Vec::new();
+    let mut facts: Vec<String> = Vec::new();
+    let mut guesses: Vec<String> = Vec::new();
     for t in &st.tasks {
         if t.status == "blocked" {
-            stuck.push(format!("- {} {} 阻塞：{}", t.id, t.title, t.block_reason));
+            facts.push(format!(
+                "- 事实：{} {} 阻塞：{}",
+                t.id, t.title, t.block_reason
+            ));
         }
     }
     for h in &st.history {
         match h.event.as_str() {
-            "validate-failed" => stuck.push(format!(
-                "- validate 失败过：{}（{}）",
+            "validate-failed" => facts.push(format!(
+                "- 事实：validate 失败过：{}（{}）",
                 h.note,
                 crate::util::fmt_time(h.ts)
             )),
-            "auto-paused" => stuck.push(format!("- 自动暂停（长时间无进展）：{}", h.note)),
-            "rotate" => stuck.push(format!("- 上下文溢出触发 rotate：{}", h.note)),
-            "task-blocked" | "task-blocked(tag)" => stuck.push(format!("- 任务阻塞：{}", h.note)),
+            "auto-paused" => facts.push(format!("- 事实：自动暂停（长时间无进展）：{}", h.note)),
+            "rotate" => facts.push(format!("- 事实：上下文溢出触发 rotate：{}", h.note)),
+            "task-blocked" | "task-blocked(tag)" => {
+                facts.push(format!("- 事实：任务阻塞：{}", h.note))
+            }
             _ => {}
         }
     }
-    if stuck.is_empty() {
+    let mut seen_facts = std::collections::HashSet::new();
+    facts.retain(|f| seen_facts.insert(f.clone()));
+    if facts.is_empty() {
         out.push_str("（没有阻塞或失败记录）\n");
     } else {
-        for s in stuck.iter().take(20) {
+        for s in facts.iter().take(20) {
             out.push_str(s);
             out.push('\n');
         }
     }
+    if !blocked.is_empty() {
+        guesses.push("- 推断：阻塞任务的直接原因见上方「事实」里的 block_reason；若原因仍是猜测，先复现再解阻。".to_string());
+    }
+    if !guesses.is_empty() {
+        out.push('\n');
+        for g in guesses {
+            out.push_str(&g);
+            out.push('\n');
+        }
+    }
     out.push_str("\n## 下次如何避免\n\n");
-    let had_fail = st.history.iter().any(|h| h.event == "validate-failed");
-    let had_rotate = st.history.iter().any(|h| h.event == "rotate");
-    let had_stall = st.history.iter().any(|h| h.event == "auto-paused");
+    out.push_str("- 推断（改进建议）：\n");
     let mut tips: Vec<&str> = Vec::new();
     if had_fail {
         tips.push("validate 失败不要连着重跑：先读失败输出、最小复现，再改；改完跑全量确认无回归");
@@ -6526,7 +6947,7 @@ pub fn render_retro(st: &GoalState, now: i64) -> String {
         tips.push("可考虑把重复出现的人工步骤固化成 methodology 模板或 validate 命令");
     }
     for t in &tips {
-        out.push_str(&format!("- {}\n", t));
+        out.push_str(&format!("  - {}\n", t));
     }
     out.push_str("\n## 方法论是否有效\n\n");
     let with_method: Vec<&Task> = st
@@ -6535,11 +6956,11 @@ pub fn render_retro(st: &GoalState, now: i64) -> String {
         .filter(|t| !t.methodology.is_empty())
         .collect();
     if with_method.is_empty() {
-        out.push_str("- 本 goal 没有指定方法论；下次可给任务加 `--methodology tdd|debug|refactor|review` 让阶段门控自动引导\n");
+        out.push_str("- 推断：本 goal 没有指定方法论；下次可给任务加 `--methodology tdd|debug|refactor|review` 让阶段门控自动引导\n");
     } else {
         for t in with_method.iter().take(10) {
             out.push_str(&format!(
-                "- {} 用 {}（gate={}）：阶段 {}，证据 {} 条\n",
+                "- {} 用 {}（gate={}）：阶段 {}，证据 {} 条（事实）\n",
                 t.id,
                 t.methodology,
                 gate_for(t).label(),
@@ -14223,5 +14644,206 @@ mod tests {
         assert!(r.contains("turns：100/100（100%）"), "{}", r);
         assert!(r.contains("耗尽"), "应提示耗尽轴：{}", r);
         assert!(!r.contains("早停"), "未达成不该写早停：{r}");
+    }
+
+    #[test]
+    fn format_evidence_lines_truncates_and_wraps() {
+        // 空输入不 panic，返回空 Vec
+        assert!(format_evidence_lines("   ", 100, "  ").is_empty());
+        assert!(format_evidence_lines("", 100, "").is_empty());
+        // 多句换行：每行带缩进，且不出现一整行挤在一起
+        let multi =
+            "改了 src/a.rs:10 crash 处理。cargo test 通过 3/3。tests/e2e.sh 9 passed 0 failed。";
+        let lines = format_evidence_lines(multi, 200, "  ");
+        assert!(lines.len() >= 2, "{:?}", lines);
+        assert!(lines.iter().all(|l| l.starts_with("  ")), "{:?}", lines);
+        assert!(lines.iter().any(|l| l.contains("src/a.rs:10")));
+        assert!(lines.iter().any(|l| l.contains("cargo test")));
+        // 超长证据：受 max_chars 约束，截断处带省略号与原文位置说明
+        let long: String = (1..=40)
+            .map(|i| format!("第{i}步跑 cargo test 检查 src/x.rs:{i} 并通过。"))
+            .collect();
+        let lines = format_evidence_lines(&long, 120, "  ");
+        assert!(lines.len() >= 2, "{:?}", lines);
+        assert!(lines.iter().any(|l| l.contains("已截断")), "{:?}", lines);
+        for l in &lines {
+            let body = l.strip_prefix("  ").unwrap_or(l);
+            assert!(body.chars().count() <= 140, "行过长：{l}");
+        }
+        // 单句超长（无句末标点）也会被截断并带省略号，不会无限长
+        let one = "x".repeat(500);
+        let lines = format_evidence_lines(&one, 100, "");
+        assert!(
+            lines.iter().all(|l| l.chars().count() <= 140),
+            "{:?}",
+            lines
+        );
+        assert!(lines.iter().any(|l| l.contains('…')));
+        // 代码围栏内原样保留
+        let fenced = "```\nlet a = 1。\n```";
+        let lines = format_evidence_lines(fenced, 200, "");
+        assert!(lines.iter().any(|l| l.contains("```")), "{:?}", lines);
+    }
+
+    #[test]
+    fn dedup_evidence_notes_by_fingerprint() {
+        let notes = [
+            "src/a.rs:10 单测通过。",
+            "src/a.rs:10 单测通过", // 标点/空白差异 → 同指纹
+            "src/b.rs:20 实测 exit 0",
+            "   ",
+        ];
+        let uniq = dedup_evidence_notes(notes.iter().copied());
+        assert_eq!(uniq.len(), 3, "{:?}", uniq);
+        assert_eq!(uniq[0], "src/a.rs:10 单测通过。");
+        assert_eq!(uniq[1], "src/b.rs:20 实测 exit 0");
+        assert_eq!(uniq[2], "   ", "空指纹不误合并");
+    }
+
+    #[test]
+    fn report_conclusion_first_and_fact_inference_split() {
+        let mut st = state_with(task_with_criteria(2, 2));
+        st.tasks[0].status = "achieved".into();
+        st.lifecycle = L_ACHIEVED.into();
+        let r = render_report(&st, 100);
+        // 结论与现状在预算利用率之前
+        let c = r
+            .find("## 结论与现状（一眼看懂）")
+            .expect("应有结论与现状段");
+        let b = r.find("## 预算利用率").expect("应有预算利用率段");
+        let t = r.find("## ✓ 1").expect("应有任务段");
+        assert!(c < b && b < t, "结论段应最先：c={c} b={b} t={t}\n{r}");
+        assert!(r.contains("- 事实：状态 "), "{r}");
+        assert!(r.contains("- 推断（判断与建议，不是事实）："), "{r}");
+        // 预算利用率结论移到数字行之前
+        let sec = &r[b..t];
+        let concl = sec.find("结论：").expect("预算段有结论");
+        let turns = sec.find("- turns：").expect("预算段有数字行");
+        assert!(concl < turns, "预算结论应在数字行之前：{sec}");
+        // 两个质量段不再重名（除「质量摘要（真实产出）」外不再是裸 `## 质量摘要`）
+        assert!(r.contains("## 质量摘要（真实产出）"), "{r}");
+        assert!(
+            !r.contains("## 质量摘要\n"),
+            "不应出现重名的裸 ## 质量摘要\n{r}"
+        );
+        assert!(r.contains("## 任务明细（每任务完成情况）"), "{r}");
+    }
+
+    #[test]
+    fn report_evidence_is_bounded_and_deduped() {
+        let mut st = state_with(task_with_criteria(1, 2));
+        let long: String = (1..=40)
+            .map(|i| format!("第{i}步跑 cargo test 检查 src/x.rs:{i} 并通过。"))
+            .collect();
+        st.tasks[0].evidence.push(Evidence {
+            ts: 1,
+            criterion: 1,
+            note: long.clone(),
+            auto: false,
+        });
+        // 同标准重复证据 + 空白差异的重复
+        st.tasks[0].evidence.push(Evidence {
+            ts: 2,
+            criterion: 1,
+            note: format!("{long} "),
+            auto: false,
+        });
+        // 过程记录里有同一 note 的两条 evidence 历史
+        for ts in [1, 2] {
+            st.history.push(HistoryEntry {
+                ts,
+                event: "evidence".into(),
+                note: long.clone(),
+            });
+        }
+        let r = render_report(&st, 100);
+        // 超长证据被限长换行，不再是单行几百字
+        let ev_lines: Vec<&str> = r
+            .lines()
+            .filter(|l| l.trim_start().starts_with("- 证据："))
+            .collect();
+        assert_eq!(ev_lines.len(), 1, "重复证据只渲染一条：{:?}", ev_lines);
+        assert!(
+            ev_lines[0].chars().count() < 300,
+            "单条首行限长：{}",
+            ev_lines[0]
+        );
+        assert!(r.contains("已截断"), "超长证据应注明截断：{r}");
+        assert!(
+            r.contains("另有 1 条重复证据已省略"),
+            "重复证据应计数省略：{r}"
+        );
+        // 过程记录里同一 note 也只展开一次，重复条标注省略
+        assert!(r.contains("（与上文重复，已省略）"), "过程记录应去重：{r}");
+    }
+
+    #[test]
+    fn review_conclusion_first_and_fingerprint_still_parses() {
+        let st = state_with(task_with_criteria(1, 2));
+        let dir = Path::new("/nonexistent-dir-for-unit-test");
+        let rv = render_review(&st, &st.tasks[0], dir, "approve：已核对", 100);
+        let c = rv.find("## 结论").expect("应有结论段");
+        let s = rv.find("## 现状（事实）").expect("应有现状事实段");
+        let g = rv.find("## 改动摘要（git）").expect("应有改动摘要");
+        assert!(c < s && s < g, "结论应最先：{rv}");
+        assert!(rv.contains("审查结论：approve：已核对"));
+        assert!(rv.contains("- 事实：验收覆盖"), "{rv}");
+        assert!(rv.contains("[推断]"), "{rv}");
+        // 指纹行仍可被 parse_review_fingerprint 解析
+        let sample = "## 改动摘要（git）\n\n- 改动指纹：deadbeef\n";
+        assert_eq!(
+            parse_review_fingerprint(sample).as_deref(),
+            Some("deadbeef")
+        );
+        assert!(rv.contains("- 改动指纹：无（非 git 仓库）"), "{rv}");
+    }
+
+    #[test]
+    fn retro_conclusion_first_and_evidence_bounded() {
+        let mut st = state_with(task_with_criteria(1, 2));
+        st.tasks[0].status = "achieved".into();
+        let long: String = (1..=30)
+            .map(|i| format!("第{i}轮 cargo test 通过并核对 src/x.rs:{i}。"))
+            .collect();
+        st.tasks[0].evidence.push(Evidence {
+            ts: 1,
+            criterion: 1,
+            note: long.clone(),
+            auto: false,
+        });
+        st.tasks[0].evidence.push(Evidence {
+            ts: 2,
+            criterion: 1,
+            note: format!("{long} "),
+            auto: false,
+        });
+        st.history.push(HistoryEntry {
+            ts: 1,
+            event: "validate-failed".into(),
+            note: "T1".into(),
+        });
+        let rt = render_retro(&st, 200);
+        let c = rt.find("## 结论与现状（一眼看懂）").expect("应有结论段");
+        let d = rt.find("## 做了什么").expect("应有做了什么");
+        assert!(c < d, "复盘结论应在做了什么之前：{rt}");
+        assert!(rt.contains("- 事实：状态 "), "{rt}");
+        assert!(rt.contains("- 推断（判断与建议，不是事实）："), "{rt}");
+        let ev: Vec<&str> = rt
+            .lines()
+            .filter(|l| l.trim_start().starts_with("- 关键证据："))
+            .collect();
+        assert_eq!(ev.len(), 1, "重复证据只留一条：{:?}", ev);
+        assert!(ev[0].chars().count() < 300, "关键证据限长：{}", ev[0]);
+        assert!(rt.contains("已截断"), "{rt}");
+        // 预算结论在数字之前
+        let sec_start = rt.find("## 预算利用率").unwrap();
+        let sec = &rt[sec_start..d];
+        assert!(
+            sec.find("结论：").unwrap() < sec.find("- turns：").unwrap(),
+            "{sec}"
+        );
+        // 卡在哪里的事实与推断分开
+        assert!(rt.contains("- 事实：validate 失败过：T1"), "{rt}");
+        assert!(rt.contains("- 推断（改进建议）："), "{rt}");
     }
 }
