@@ -7,6 +7,8 @@ const DIST = new URL('../dist/', import.meta.url).pathname
 const REQUIRED_TEXT = [
   'Goal-driven execution for Claude Code',
   'Give it a goal.',
+  'It finishes the job.',
+  '它自己干到证据点头。',
   'It refuses shortcuts that look like progress.',
   'The numbers live in the repo.',
   '目标不是一段聊天记录。',

@@ -61,6 +61,11 @@ export interface Content {
   hero: {
     tagline: string
     headline: string[]
+    /**
+     * h1 里唯一带强调色的第二句：与主句同字号，靠颜色而非缩字号把主张拎出来。
+     * 桌面一句一行、与主句一样宽；窄屏整句自动折行，不靠我们手动切。
+     */
+    highlight: string
     sub: string
     badges: string[]
     primaryCta: string
@@ -75,6 +80,8 @@ export interface Content {
   }
   loop: {
     kicker: string
+    /** 区块顶部的传单式大字主张：一句断言，≥48px，与标题分开两级。 */
+    claim: string
     title: string
     intro: string
     steps: FlowStep[]
@@ -83,6 +90,7 @@ export interface Content {
   }
   limits: {
     kicker: string
+    claim: string
     title: string
     intro: string
     accepted: string
@@ -93,6 +101,7 @@ export interface Content {
   }
   evidence: {
     kicker: string
+    claim: string
     title: string
     intro: string
     metrics: Metric[]
@@ -102,6 +111,7 @@ export interface Content {
   }
   install: {
     kicker: string
+    claim: string
     title: string
     intro: string
     command: string
@@ -112,10 +122,23 @@ export interface Content {
   }
   faq: {
     kicker: string
+    claim: string
     title: string
     items: FaqItem[]
   }
-  final: { kicker: string; title: string; cta: string }
+  /** 痛点到结果的对照带：左栏「没有它的样子」，右栏「有它的样子」。 */
+  contrast: {
+    kicker: string
+    claim: string
+    title: string
+    /** 两栏标签：左栏是「过去」的常态，右栏是「现在」。 */
+    withoutLabel: string
+    withLabel: string
+    /** 两栏各 3 条，一条一句，30px 大字；左栏划掉、右栏实墨。 */
+    without: string[]
+    with: string[]
+  }
+  final: { kicker: string; claim: string; title: string; cta: string }
   footer: { line: string; links: { label: string; href: string }[] }
 }
 
@@ -131,8 +154,9 @@ const EN: Content = {
   repoLabel: 'GitHub repository',
   hero: {
     tagline: 'Goal-driven execution for Claude Code',
-    headline: ['Give it a goal.', 'Get work that proves it.'],
-    sub: 'One sentence in. A plan, a budget, three to eight tasks with acceptance criteria out. The loop runs past every Stop until the evidence agrees.',
+    headline: ['Give it a goal.'],
+    highlight: 'It finishes the job.',
+    sub: 'A plan, a budget and three to eight tasks with acceptance criteria. The loop keeps running after every Stop until the evidence agrees.',
     badges: ['Rust · MIT', 'State per session', 'Linux and macOS builds'],
     primaryCta: 'Install in one line',
     secondaryCta: 'See the loop',
@@ -153,6 +177,7 @@ const EN: Content = {
   },
   loop: {
     kicker: 'How the loop works',
+    claim: 'Plan, run, prove. Every turn.',
     title: 'One line in. A loop out.',
     intro: 'Every turn runs the same three moves. None of them can be skipped by asking nicely.',
     steps: [
@@ -172,13 +197,14 @@ const EN: Content = {
   },
   limits: {
     kicker: 'What it does, what it refuses',
+    claim: 'Cheats get turned away.',
     title: 'It refuses shortcuts that look like progress.',
     intro: 'Three gates stand between a task and the word “done”. Each has a cheap way to cheat, and each cheat is turned away.',
     accepted: 'Accepted',
     rejected: 'Rejected',
     gates: [
       { name: 'Evidence', rounds: 'per criterion', accepted: 'src/lib/github.ts:41 · CACHE_TTL_MS', rejected: '“done” · “ok” · “通过”', rule: 'needs an anchor, or at least 8 characters that are not filler' },
-      { name: 'Validate', rounds: '1 · 2 · 3', accepted: '113 tests passed, twice in a row', rejected: 'one green run, then claim victory', rule: 'light 1 · standard 2 · strict 3 consecutive rounds' },
+      { name: 'Validate', rounds: '1 · 2 · 3', accepted: '123 tests passed, twice in a row', rejected: 'one green run, then claim victory', rule: 'light 1 · standard 2 · strict 3 consecutive rounds' },
       { name: 'Phases', rounds: '5 ordered', accepted: 'research → plan → implement → review → verify', rejected: 'jump straight to implement', rule: 'strict skips no phase · standard may not skip review or verify' },
     ],
     refusalTitle: 'Also refused',
@@ -190,10 +216,11 @@ const EN: Content = {
   },
   evidence: {
     kicker: 'How well it holds up',
+    claim: 'Numbers, from the repo.',
     title: 'The numbers live in the repo.',
     intro: 'Taken from the commit that published this page. CI re-runs the guards on every push, so they cannot drift quietly.',
     metrics: [
-      { value: '113', label: 'unit and integration tests', note: 'cargo test --release --locked', glyph: 'dots', count: 113 },
+      { value: '123', label: 'unit and integration tests', note: 'cargo test --release --locked', glyph: 'dots', count: 123 },
       { value: '5', unit: 'guards', label: 'repository hygiene', note: 'docs layout 3 · public hygiene 2', glyph: 'shields', count: 5 },
       { value: '2', unit: 'OS', label: 'CI matrix', note: 'fmt, clippy, release build, tests', glyph: 'rings', count: 2 },
       { value: '6', unit: 'methodologies', label: 'phase sequences', note: 'standard · tdd · debug · refactor · review · light', glyph: 'hexagon', count: 6 },
@@ -210,6 +237,7 @@ const EN: Content = {
   },
   install: {
     kicker: 'Install',
+    claim: 'One line. Then it runs.',
     title: 'Two ways in. The second needs no Rust.',
     intro: 'Each release ships x86_64 and aarch64 tarballs for Linux and macOS, with a SHA256SUMS file that install.sh checks.',
     command: 'curl -fsSLO {URL}/releases/latest/download/install.sh &&\nVIBE_GOAL_MODE=release bash install.sh',
@@ -224,6 +252,7 @@ const EN: Content = {
   },
   faq: {
     kicker: 'Questions',
+    claim: 'Short answers, no sales voice.',
     title: 'The ones that come up first.',
     items: [
       {
@@ -244,8 +273,26 @@ const EN: Content = {
       },
     ],
   },
+  contrast: {
+    kicker: 'Same goal, two endings',
+    claim: 'Same input. Different ending.',
+    title: 'One of these two is still guessing at turn six.',
+    withoutLabel: 'Without it',
+    withLabel: 'With it',
+    without: [
+      'Hope is not a plan.',
+      'Done is a feeling.',
+      'Nobody wrote the criteria.',
+    ],
+    with: [
+      'Every task has criteria.',
+      'Done needs evidence.',
+      'The loop keeps going.',
+    ],
+  },
   final: {
     kicker: 'Start here',
+    claim: 'Pick a goal. Get it finished.',
     title: 'Pick a goal you would not hand to a chat window.',
     cta: 'Open the repository',
   },
@@ -272,8 +319,9 @@ const ZH: Content = {
   repoLabel: 'GitHub 仓库',
   hero: {
     tagline: 'Claude Code 的目标驱动执行',
-    headline: ['给一个目标。', '拿回能被检验的成果。'],
-    sub: '一句话进，出来的是计划、预算、三到八个带验收标准的任务。每个 Stop 之后它都继续跑，直到证据点头。',
+    headline: ['给一个目标。'],
+    highlight: '它自己干到证据点头。',
+    sub: '计划、预算、三到八个带验收标准的任务，全从一句话里来。每个 Stop 之后它都继续跑，直到证据点头。',
     badges: ['Rust 编写 · MIT', '状态按会话隔离', 'Linux 与 macOS 预编译'],
     primaryCta: '一行命令安装',
     secondaryCta: '看这个循环',
@@ -294,6 +342,7 @@ const ZH: Content = {
   },
   loop: {
     kicker: '循环怎么转',
+    claim: '每一步都留下痕迹。',
     title: '一句话进，一个循环出。',
     intro: '每一轮都是同样三步。三步都不能靠「请帮我跳过」省掉。',
     steps: [
@@ -313,13 +362,14 @@ const ZH: Content = {
   },
   limits: {
     kicker: '做到什么，拒绝什么',
+    claim: '捷径一律不收。',
     title: '看起来像进展的捷径，它一律不收。',
     intro: '任务和「做完了」之间站着三道门。每道门都有一个偷懒的走法，每个走法都会被拦下。',
     accepted: '认',
     rejected: '不认',
     gates: [
       { name: '证据', rounds: '每条标准', accepted: 'src/lib/github.ts:41 · CACHE_TTL_MS', rejected: '「done」「ok」「通过」', rule: '要么带锚点，要么至少 8 个不是套话的字' },
-      { name: 'validate', rounds: '1 · 2 · 3 轮', accepted: '113 个测试连续两轮通过', rejected: '绿了一次就宣布胜利', rule: 'light 1 轮 · standard 2 轮 · strict 3 轮连续通过' },
+      { name: 'validate', rounds: '1 · 2 · 3 轮', accepted: '123 个测试连续两轮通过', rejected: '绿了一次就宣布胜利', rule: 'light 1 轮 · standard 2 轮 · strict 3 轮连续通过' },
       { name: '阶段', rounds: '5 个有序', accepted: '调研 → 方案 → 实现 → 审查 → 验证', rejected: '直接跳到「实现」', rule: 'strict 不跳阶段 · standard 不跳审查与验证' },
     ],
     refusalTitle: '还拒绝这些',
@@ -331,10 +381,11 @@ const ZH: Content = {
   },
   evidence: {
     kicker: '解决得怎么样',
+    claim: '数字都在仓库里。',
     title: '数字在仓库里，不在文案里。',
     intro: '全部取自发布本页的那个提交。守卫每次 push 都重跑，所以数字没法悄悄变旧。',
     metrics: [
-      { value: '113', label: '单元与集成测试', note: 'cargo test --release --locked', glyph: 'dots', count: 113 },
+      { value: '123', label: '单元与集成测试', note: 'cargo test --release --locked', glyph: 'dots', count: 123 },
       { value: '5', unit: '项', label: '仓库卫生守卫', note: '文档布局 3 · 公开卫生 2', glyph: 'shields', count: 5 },
       { value: '2', unit: '系统', label: 'CI 矩阵', note: 'fmt、clippy、release 构建、测试', glyph: 'rings', count: 2 },
       { value: '6', unit: '套', label: '方法论阶段序列', note: 'standard · tdd · debug · refactor · review · light', glyph: 'hexagon', count: 6 },
@@ -351,6 +402,7 @@ const ZH: Content = {
   },
   install: {
     kicker: '安装',
+    claim: '一行装完，它自己跑。',
     title: '两种方式，第二种不需要 Rust。',
     intro: '每个 release 都带 x86_64 与 aarch64 的 Linux / macOS 包，以及 install.sh 会校验的 SHA256SUMS。',
     command: 'curl -fsSLO {URL}/releases/latest/download/install.sh &&\nVIBE_GOAL_MODE=release bash install.sh',
@@ -365,6 +417,7 @@ const ZH: Content = {
   },
   faq: {
     kicker: '常见问题',
+    claim: '短答，不推销。',
     title: '最先被问到的几个。',
     items: [
       {
@@ -385,8 +438,26 @@ const ZH: Content = {
       },
     ],
   },
+  contrast: {
+    kicker: '同一个目标，两种下场',
+    claim: '同样的目标，两种结局。',
+    title: '六轮之后，一个还在猜，一个已经交卷。',
+    withoutLabel: '没有它',
+    withLabel: '有它',
+    without: [
+      '「差不多了」也算完。',
+      '计划写在脑子里。',
+      '没人写得下验收标准。',
+    ],
+    with: [
+      '每个任务都有验收标准。',
+      '说完成要拿证据。',
+      'Stop 之后自己接着跑。',
+    ],
+  },
   final: {
     kicker: '从这里开始',
+    claim: '挑一个目标，让它干完。',
     title: '挑一个你不敢交给聊天窗口的目标。',
     cta: '打开仓库',
   },

@@ -7,6 +7,7 @@ import { GitHubBadge } from './components/GitHubBadge'
 import { Hero } from './components/Hero'
 import { Reveal } from './components/Reveal'
 import { Loop } from './components/Loop'
+import { Contrast } from './components/Contrast'
 import { Limits } from './components/Limits'
 import { Evidence } from './components/Evidence'
 import { Install } from './components/Install'
@@ -56,23 +57,23 @@ export function App() {
           vibe-goal
         </a>
         <div className="nav__links">
-          <a className="title-4" href="#goal">
+          <a className="title-3" href="#goal">
             {c.nav.goal}
           </a>
-          <a className="title-4" href="#limits">
+          <a className="title-3" href="#limits">
             {c.nav.limits}
           </a>
-          <a className="title-4" href="#evidence">
+          <a className="title-3" href="#evidence">
             {c.nav.evidence}
           </a>
-          <a className="title-4" href="#install">
+          <a className="title-3" href="#install">
             {c.nav.install}
           </a>
         </div>
         <div className="nav__lang" role="group" aria-label="language">
           <button
             type="button"
-            className={`nav__lang-btn caption-4 ${lang === 'en' ? 'is-active' : ''}`}
+            className={`nav__lang-btn title-3 ${lang === 'en' ? 'is-active' : ''}`}
             onClick={() => switchLang('en')}
             aria-pressed={lang === 'en'}
           >
@@ -80,7 +81,7 @@ export function App() {
           </button>
           <button
             type="button"
-            className={`nav__lang-btn caption-4 ${lang === 'zh' ? 'is-active' : ''}`}
+            className={`nav__lang-btn title-3 ${lang === 'zh' ? 'is-active' : ''}`}
             onClick={() => switchLang('zh')}
             aria-pressed={lang === 'zh'}
           >
@@ -104,6 +105,8 @@ export function App() {
         <div className="shell">
           <Loop section={c.loop} />
 
+          <Contrast section={c.contrast} />
+
           <Limits section={c.limits} />
 
           <Evidence section={c.evidence} />
@@ -117,7 +120,8 @@ export function App() {
           <Rings />
           <div className="shell final__inner">
             <p className="kicker">{c.final.kicker}</p>
-            <h2 className="heading-3 final__title">{c.final.title}</h2>
+            <h2 className="heading-2 final__claim">{c.final.claim}</h2>
+            <h3 className="heading-4 final__title">{c.final.title}</h3>
             <div className="final__ctas">
               <a className="btn btn--primary" href={REPO_URL} target="_blank" rel="noreferrer noopener">
                 <GithubLogo size={18} weight="fill" aria-hidden="true" />

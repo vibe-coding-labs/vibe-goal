@@ -62,6 +62,50 @@ export function useOnceInView<T extends Element>(rootMargin = '0px 0px -12% 0px'
   return { ref, seen }
 }
 
+/**
+ * 一次性播放的进度：进入视口后从 0 涨到 1（缓动），只播一次。
+ * 减少动画、或环境没有 requestAnimationFrame 时直接返回 1（停在终态、不留过渡）。
+ */
+export function useOnceProgress(active: boolean, durationMs = 900, delayMs = 0) {
+  const reduced = usePrefersReducedMotion()
+  const [p, setP] = useState(0)
+  const [done, setDone] = useState(false)
+
+  useEffect(() => {
+    if (done || !active) return
+    if (reduced || typeof requestAnimationFrame !== 'function' || durationMs <= 0) {
+      setP(1)
+      setDone(true)
+      return
+    }
+    let raf = 0
+    let start = 0
+    const ease = (t: number) => 1 - (1 - t) ** 3
+    const tick = (now: number) => {
+      if (!start) start = now
+      const el = now - start - delayMs
+      if (el < 0) {
+        raf = requestAnimationFrame(tick)
+        return
+      }
+      const t = Math.min(1, el / durationMs)
+      setP(ease(t))
+      if (t < 1) {
+        raf = requestAnimationFrame(tick)
+      } else {
+        setDone(true)
+      }
+    }
+    raf = requestAnimationFrame(tick)
+    return () => {
+      setDone(true)
+      cancelAnimationFrame(raf)
+    }
+  }, [active, done, reduced, durationMs, delayMs])
+
+  return p
+}
+
 export function usePrefersReducedMotion(): boolean {
   const [reduced, setReduced] = useState(false)
   useEffect(() => {

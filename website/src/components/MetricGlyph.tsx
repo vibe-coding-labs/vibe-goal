@@ -161,7 +161,7 @@ function Bar() {
       <line x1="12" y1={H / 2} x2={W - 12} y2={H / 2} stroke="var(--line-strong)" strokeWidth="2" />
       <line x1="12" y1={H / 2} x2={W * 0.72} y2={H / 2} stroke="var(--accent)" strokeWidth="6" strokeLinecap="round" />
       <circle cx={W * 0.72} cy={H / 2} r={7} fill="var(--gold)" />
-      <text x={W * 0.72} y={H / 2 - 16} fontSize="11" fill="var(--ink-2)" textAnchor="middle">
+      <text x={W * 0.72} y={H / 2 - 16} fontSize="16" fill="var(--ink-2)" textAnchor="middle">
         150k
       </text>
     </>

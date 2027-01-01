@@ -27,7 +27,7 @@ const topical = [
 const missing = topical.filter(([, needles]) => !needles.some((n) => bundle.includes(n))).map(([name]) => name)
 
 // 双语：切换按钮 + 两套标题都在产物里
-const bilingual = ['EN', '中文', 'Give it a goal.', '给一个目标。']
+const bilingual = ['EN', '中文', 'It finishes the job.', '它自己干到证据点头。']
 const missingBilingual = bilingual.filter((n) => !bundle.includes(n))
 
 if (missing.length || missingBilingual.length) {

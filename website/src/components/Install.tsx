@@ -19,11 +19,11 @@ export function Install({ section }: { section: Content['install'] }) {
     }
   }
   return (
-    <Section id="install" kicker={section.kicker} title={section.title} intro={section.intro}>
+    <Section id="install" kicker={section.kicker} claim={section.claim} title={section.title} intro={section.intro}>
       <div className="install">
         <div className="install__cmd">
           {/* 命令行按源文本里的换行拆成多行；复制的是同一条命令（换行会被 shell 接受）。 */}
-          <span className="mono caption-2 install__text">
+          <span className="mono title-3 install__text">
             {command.split('\n').map((line) => (
               <span className="install__line" key={line}>
                 {line}
@@ -32,7 +32,7 @@ export function Install({ section }: { section: Content['install'] }) {
           </span>
           <button type="button" className="copy copy--inline" onClick={copy} aria-live="polite">
             {copied ? <Check size={15} weight="bold" /> : <Copy size={15} />}
-            <span className="caption-5">{copied ? section.copied : section.copy}</span>
+            <span className="body-4">{copied ? section.copied : section.copy}</span>
           </button>
         </div>
         <ol className="install__track">

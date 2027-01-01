@@ -5,18 +5,18 @@ import { useOnceInView } from '../lib/ui'
 /** 「循环怎么转」：左半是滚动进入后自转的表盘，右半是三步节点，下方是一段真实终端输出。 */
 export function Loop({ section }: { section: Content['loop'] }) {
   return (
-    <Section id="goal" kicker={section.kicker} title={section.title} intro={section.intro}>
+    <Section id="goal" kicker={section.kicker} claim={section.claim} title={section.title} intro={section.intro}>
       <div className="loop">
         <Dial labels={section.steps.map((s) => s.title)} />
         <ol className="loop__steps">
           {section.steps.map((step, i) => (
             <li className="loop__step" key={step.title} data-index={i + 1}>
-              <span className="loop__node mono" aria-hidden="true">
+              <span className="loop__node mono">
                 {String(i + 1).padStart(2, '0')}
               </span>
               <div className="loop__body">
-                <h3 className="title-2">{step.title}</h3>
-                <p className="body-6">{step.body}</p>
+                <h3 className="heading-5">{step.title}</h3>
+                <p className="body-3">{step.body}</p>
               </div>
             </li>
           ))}
@@ -28,9 +28,9 @@ export function Loop({ section }: { section: Content['loop'] }) {
           <span className="term__dot" aria-hidden="true" />
           <span className="term__dot" aria-hidden="true" />
           <span className="term__dot" aria-hidden="true" />
-          <span className="term__title mono caption-4">{section.termTitle}</span>
+          <span className="term__title mono caption-2">{section.termTitle}</span>
         </div>
-        <div className="term__body mono caption-2">
+        <div className="term__body mono title-3">
           {section.termLines.map((line, i) => (
             <div className={`term__line term__line--${line.kind}`} key={i}>
               <span className="term__sigil" aria-hidden="true">
@@ -53,7 +53,7 @@ function Dial({ labels }: { labels: string[] }) {
   const { ref, seen } = useOnceInView<HTMLDivElement>('0px 0px -10% 0px')
   return (
     <div ref={ref} className={`dial ${seen ? 'is-running' : ''}`} aria-hidden="true">
-      <svg viewBox="0 0 260 260" width="260" height="260" className="dial__svg">
+      <svg viewBox="0 0 260 260" className="dial__svg">
         <circle cx="130" cy="130" r={R} className="dial__track" />
         <circle
           cx="130"
@@ -75,7 +75,7 @@ function Dial({ labels }: { labels: string[] }) {
             {label}
           </span>
         ))}
-        <span className="dial__cap mono">01 → 02 → 03</span>
+        <span className="dial__cap mono cursor__hint" aria-hidden="true">01 → 02 → 03</span>
       </div>
     </div>
   )
