@@ -454,25 +454,347 @@ pub fn evidence_quality(note: &str) -> Result<(), String> {
     if alnum.len() >= 2 && alnum.iter().all(|c| *c == alnum[0]) {
         return Err("证据不能是重复的单个字符/数字，请写具体内容（文件/命令/输出）".into());
     }
-    // 拒绝「只有做法、没有任何可复核锚点」：没有路径/命令/数字/等号之类可查证线索
-    let has_anchor = t.contains('/')
-        || t.contains('\\')
-        || t.contains(':')
-        || t.contains('=')
-        || t.contains('`')
-        || t.ends_with("exit 0")
-        || t.contains("passed")
-        || t.contains("通过")
-        || t.contains("实测")
-        || t.contains("输出")
-        || t.chars().any(|c| c.is_ascii_digit())
-        || t.contains("test");
-    if !has_anchor && n < 24 {
+    // 拒绝把验证推给未来：「稍后验证/下轮补/待确认/应该没问题」——证据只能写已经发生、可复核的事
+    const DEFERRED: &[&str] = &[
+        "稍后验证",
+        "稍后再验",
+        "下轮补",
+        "下一轮补",
+        "待确认",
+        "待验证",
+        "以后再验",
+        "回头验证",
+        "应该没问题",
+        "应该可以",
+        "大概没问题",
+        "预计通过",
+        "理论上可以",
+        "还没验证",
+        "未验证",
+        "尚未验证",
+        "TODO",
+        "todo",
+    ];
+    // 大小写不敏感匹配，但 `todo` 要按整词边界匹配：否则 `quorum_todos`、`todos_filter`
+    // 这类正常代码标识符会被当成「推给未来」误拒。
+    let low_t = t.to_lowercase();
+    let is_word = |w: &str| -> bool {
+        if w != "todo" {
+            return low_t.contains(w);
+        }
+        let mut from = 0usize;
+        while let Some(i) = low_t[from..].find("todo") {
+            let start = from + i;
+            let end = start + 4;
+            let before_ok = low_t[..start]
+                .chars()
+                .next_back()
+                .map(|c| !(c.is_alphanumeric() || c == '_'))
+                .unwrap_or(true);
+            let after_ok = low_t[end..]
+                .chars()
+                .next()
+                .map(|c| !(c.is_alphanumeric() || c == '_'))
+                .unwrap_or(true);
+            if before_ok && after_ok {
+                return true;
+            }
+            from = end;
+        }
+        false
+    };
+    if let Some(w) = DEFERRED.iter().find(|w| is_word(&w.to_lowercase())) {
         return Err(format!(
-            "证据「{t}」缺少可复核的锚点：请包含文件路径/行号、命令、数字或输出摘要"
+            "证据「{t}」包含「{w}」：证据只能记录已经做完并验证过的事，不能把验证推给未来轮次；请先真的跑一遍命令/读一遍代码，再把输出摘要与文件:行号写进来"
+        ));
+    }
+    // 拒绝「只有做法、没有任何可复核锚点」：没有路径/行号/命令输出之类可查证线索
+    if !note_has_real_anchor(t) {
+        return Err(format!(
+            "证据「{t}」缺少可复核的锚点：只写结论不算证据。请改成这三种写法之一——①`文件:行号` + 做了什么（如 src/goal.rs:553 新增 criteria_quality）；②`命令` + 真实输出片段（如 `cargo test` 输出 141 passed）；③测试名 + 结果。纯描述、纯数字、纯引号都不算锚点"
         ));
     }
     Ok(())
+}
+
+/// 证据的「硬锚点」判定（与 criteria 的可验证物区分）：
+/// - `文件:行号`：冒号后跟数字，且冒号前像路径/文件名；
+/// - `第N行`：中文行号引用；
+/// - 命令 + 输出：反引号/命令行 + passed/failed/exit/输出 等结果词之一；
+/// - 测试名 + 结果：`xxx` 出现在 passed/ok 附近。
+/// 纯数字（版本号、百分比）、纯引号、只有冒号都不算。
+pub fn note_has_real_anchor(note: &str) -> bool {
+    let t = note.trim();
+    let low = t.to_lowercase();
+    // ① 文件:行号 —— 冒号后是 1~5 位数字，冒号前有 '/' 或看起来是文件名（含 . 或长于 3 的非数字串）
+    for (i, c) in t.char_indices() {
+        if c != ':' && c != '：' {
+            continue;
+        }
+        let after: String = t[i + c.len_utf8()..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if after.is_empty() || after.len() > 7 {
+            continue;
+        }
+        let before: String = t[..i]
+            .chars()
+            .rev()
+            .take_while(|c| !c.is_whitespace() && !"，。、；：！？（）()「」【】`\"'".contains(*c))
+            .collect();
+        let before: String = before.chars().rev().collect();
+        if before.contains('/') {
+            return true;
+        }
+    }
+    // ② 中文行号：第3311行 / 第 3311 行
+    if t.contains('第') && t.contains('行') {
+        let ok = t.split('第').any(|seg| {
+            seg.chars()
+                .next()
+                .map(|c| c.is_ascii_digit())
+                .unwrap_or(false)
+        });
+        if ok {
+            return true;
+        }
+    }
+    // ③ 命令 + 输出片段：结果词必须与命令/测试词同现
+    has_command_output_pair(t, &low)
+}
+
+/// 命令 + 输出片段同现判定：证据要能被人照着复现，所以必须同时有
+/// 「能跑的东西」与「跑出来的结果」。
+pub fn has_command_output_pair(t: &str, low: &str) -> bool {
+    // 要求具体结果词（不是「输出了…」这种含糊说法）
+    let has_result = low.contains("test result")
+        || low.contains("ok.")
+        || low.contains("passed")
+        || low.contains("pass")
+        || low.contains("failed")
+        || low.contains("error")
+        || low.contains("exit 0")
+        || low.contains("exit=")
+        || low.contains("state=")
+        || t.contains("通过")
+        || t.contains('✓')
+        || t.contains('✗');
+    let has_cmd = low.contains("cargo ")
+        || low.contains("npm ")
+        || low.contains("pnpm ")
+        || low.contains("yarn ")
+        || low.contains("python")
+        || low.contains("pytest")
+        || low.contains("grep ")
+        || low.contains("curl ")
+        || low.contains("vibe-goal ")
+        || low.contains("goal ")
+        || low.contains("git ")
+        || low.contains("输出")
+        || t.contains('`');
+    has_result && has_cmd
+}
+
+/// 验收标准里「万能词」：写了等于没写，无法判定做到没做到。
+/// 「完成/可用/正常/优化得更好」这类词单独成句时任何任务都能声称满足，
+/// 必须逼出可验证物（数字阈值、文件:行号、命令与输出、引号里的具体行为）。
+const VAGUE_CRITERIA_WORDS: &[&str] = &[
+    "完成",
+    "已完成",
+    "做完",
+    "做好",
+    "可用",
+    "能用",
+    "正常",
+    "正确",
+    "良好",
+    "稳定",
+    "健壮",
+    "合理",
+    "完善",
+    "优化",
+    "更好",
+    "改进",
+    "提升",
+    "清晰",
+    "简洁",
+    "干净",
+    "没问题",
+    "符合预期",
+    "功能齐全",
+    "体验好",
+    "能跑",
+    "能运行",
+    "能工作",
+    "支持",
+    "实现",
+    "修复",
+    "修好",
+    "解决",
+];
+
+fn criteria_anchor_hits(s: &str) -> Vec<&'static str> {
+    let mut hits = Vec::new();
+    if s.chars().any(|c| c.is_ascii_digit()) {
+        hits.push("数字");
+    }
+    // 文件:行号（`src/goal.rs:3311`、`goal.rs 第3311行`）
+    if s.contains("第") && s.contains('行') {
+        hits.push("文件:行号");
+    }
+    if s.contains('/') || s.contains('\\') {
+        hits.push("路径");
+    }
+    // 引号/反引号里的具体行为或输出片段
+    if s.contains('`') || s.contains('「') || s.contains('“') {
+        hits.push("引号内容");
+    }
+    let low = s.to_lowercase();
+    for cmd in [
+        "cargo",
+        "npm ",
+        "pnpm",
+        "python",
+        "grep",
+        "goal evidence",
+        "vibe-goal",
+        "test",
+        "单测",
+        "命令",
+        "输出",
+        "exit",
+        "passed",
+        "failed",
+        "http",
+    ] {
+        if low.contains(cmd) {
+            hits.push("命令/输出");
+            break;
+        }
+    }
+    // 「文件」「字段」「函数」「枚」「个」「行」「列」「秒」「字」等可数名词 + 上面数字，组合起来才是可验证物；
+    // 单有数字也可能是版本号/序号，因此「命令/输出/路径/引号」任一命中即算，纯数字需配合量词或冒号。
+    hits
+}
+
+/// 验收标准质量校验：拒绝「没法验收」的万能标准。
+///
+/// 判定顺序：
+/// 1) 太短（<12 字）且没有任何可验证物；
+/// 2) 整条由万能词拼成（「功能完成且正常可用」）；
+/// 3) 完全没有可验证物（数字 / 文件:行号 / 路径 / 引号内容 / 命令与输出）。
+pub fn criteria_quality(c: &str) -> Result<(), String> {
+    let t = c.trim();
+    let n = t.chars().count();
+    if n < 6 {
+        return Err(format!(
+            "验收标准「{t}」太短（{n} 字）：要写到能判定的程度，例如「status 输出新增 X 行，含 Y 与 Z」或「`cargo test` 中 N 个用例覆盖 A/B 两路径」"
+        ));
+    }
+    if n < 12 && criteria_anchor_hits(t).is_empty() {
+        return Err(format!(
+            "验收标准「{t}」太短且没有可验证物：请补上数字阈值、文件:行号、命令与输出或引号里的具体行为"
+        ));
+    }
+    // 整条由万能词拼成：按分隔符切开后每一段都是万能词（含其去掉虚词后的核心词）
+    let segs: Vec<String> = t
+        .split(|c: char| {
+            c.is_whitespace()
+                || c.is_ascii_punctuation()
+                || "，。、；：！？（）()「」【】".contains(c)
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let core = |w: &str| -> String {
+        let mut s: String = w
+            .chars()
+            .filter(|c| !VIRTUAL_PARTICLES.contains(*c) && *c != '部' && *c != '地')
+            .collect();
+        for pre in [
+            "功能", "结果", "整体", "代码", "任务", "工作", "系统", "体验",
+        ] {
+            if let Some(r) = s.strip_prefix(pre) {
+                s = r.to_string();
+            }
+        }
+        s
+    };
+    let is_vague = |w: &str| -> bool {
+        if VAGUE_CRITERIA_WORDS.contains(&w) {
+            return true;
+        }
+        // 去掉虚词与「功能/系统/体验」类前缀后仍是万能词（「功能正常」「体验更好」）
+        let k = core(w);
+        !k.is_empty() && VAGUE_CRITERIA_WORDS.contains(&k.as_str())
+    };
+    if segs.len() >= 2 && segs.iter().all(|s| is_vague(s)) {
+        return Err(format!(
+            "验收标准「{t}」全是「完成/可用/正常」类万能词，任何任务都能声称满足；请改成可判定的描述（数字阈值 / 文件:行号 / 命令与输出 / 引号里的具体行为）"
+        ));
+    }
+    // 有可验证物就直接通过：即使写着「功能正常」，只要给了判定依据就能验收。
+    if criteria_anchor_hits(t).is_empty() {
+        return Err(format!(
+            "验收标准「{t}」没有可验证物：请给出数字阈值、文件:行号、命令与输出，或把具体行为写进引号（例如「`status` 输出一行『标准体检：N 条不合格』」）"
+        ));
+    }
+    Ok(())
+}
+
+/// 整个 goal 的标准体检：返回每条不合格标准的 (task_id, criterion_no, 原文, 原因)。
+/// 只检查还没完成的任务：已完成任务是既成事实，追溯它的历史标准只会让 verify 永远 FAIL，
+/// 反而逼人去绕过门禁；它们的标准仍在报告里展示（不阻断）。
+pub fn criteria_audit(st: &GoalState) -> Vec<(String, usize, String, String)> {
+    let mut out = Vec::new();
+    for t in &st.tasks {
+        if t.status == "achieved" {
+            continue;
+        }
+        for (i, c) in t.criteria.iter().enumerate() {
+            if let Err(e) = criteria_quality(c) {
+                out.push((t.id.clone(), i + 1, c.clone(), e));
+            }
+        }
+    }
+    out
+}
+
+/// 标准体检的一行摘要（status / verify / 报告三处共用同一措辞）。
+pub fn criteria_audit_line(st: &GoalState) -> String {
+    let bad = criteria_audit(st);
+    let open: usize = st
+        .tasks
+        .iter()
+        .filter(|t| t.status != "achieved")
+        .map(|t| t.criteria.len())
+        .sum();
+    let done_criteria: usize = st
+        .tasks
+        .iter()
+        .filter(|t| t.status == "achieved")
+        .map(|t| t.criteria.len())
+        .sum();
+    let tail = if done_criteria > 0 {
+        format!("（已完成任务的 {done_criteria} 条历史标准不追溯）")
+    } else {
+        String::new()
+    };
+    if bad.is_empty() {
+        return format!(
+            "标准体检：{open} 条验收标准全部可判定（有数字/锚点/命令或具体行为）{tail}"
+        );
+    }
+    let hit: Vec<String> = bad
+        .iter()
+        .map(|(id, n, _, _)| format!("{id}#{n}"))
+        .collect();
+    format!(
+        "标准体检：{open} 条里 {} 条不合格（{}）——这类标准无法判定是否做到，请改成可验证描述{tail}",
+        bad.len(),
+        hit.join("、")
+    )
 }
 
 /// 归一化证据文本用于查重：去空白/标点/大小写，剔除虚词与常见前缀差异。
@@ -598,11 +920,211 @@ pub fn duplicate_evidence(t: &Task, criterion: usize, note: &str) -> Option<Stri
     None
 }
 
-/// 证据锚点有效性：note 必须至少含一个可复核的锚点：
-/// - 存在的文件路径（extract_paths 命中 dir 内或绝对存在）
-/// - 或命令/输出线索：`exit 0` / `passed` / `failed` / 数字+命令词 / 反引号内容 / 冒号行号
+/// 证据可复核档位：决定这条证据能不能被别人照着复原。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Reviewability {
+    /// 可定位：写到了存在文件的具体行（文件 + 行号都在，且行号不超过文件行数）
+    Locatable,
+    /// 可复现：写了命令 + 真实输出片段（照着跑能得到同样结果）
+    Reproducible,
+    /// 形式化：只有描述，没有可查证线索
+    Formal,
+}
+
+impl Reviewability {
+    pub fn label(self) -> &'static str {
+        match self {
+            Reviewability::Locatable => "可定位",
+            Reviewability::Reproducible => "可复现",
+            Reviewability::Formal => "形式化",
+        }
+    }
+}
+
+/// 从证据文本里抽出 `文件:行号` 引用，只保留文件真实存在且行号在文件行数内的。
+/// 返回「可定位」的 (文件, 行号) 列表；抽不到或对不上就返回空。
+pub fn locate_anchor_refs(note: &str, dir: &Path) -> Vec<(String, usize)> {
+    let mut out: Vec<(String, usize)> = Vec::new();
+    for raw in
+        note.split(|c: char| c.is_whitespace() || "，。、；！？（）()「」【】`\"'".contains(c))
+    {
+        let t = raw.trim_matches(|c: char| ",;!?()[]{}<>".contains(c));
+        let (head, tail) = match t.rsplit_once(':') {
+            Some(v) => v,
+            None => continue,
+        };
+        // 允许 `path:12-34`，只看起始行
+        let start = tail.split('-').next().unwrap_or("");
+        let line: usize = match start.parse() {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if line == 0 || head.is_empty() || head.contains("://") {
+            continue;
+        }
+        if !extract_paths(&format!("{head}:{line}"))
+            .iter()
+            .any(|p| p == head)
+        {
+            continue;
+        }
+        let abs = PathBuf::from(head);
+        let rel = dir.join(head);
+        let path = if abs.is_file() {
+            abs
+        } else if rel.is_file() {
+            rel
+        } else {
+            continue;
+        };
+        let total = std::fs::read_to_string(&path)
+            .map(|s| s.lines().count())
+            .unwrap_or(0);
+        if total == 0 || line > total {
+            continue;
+        }
+        if !out.iter().any(|(f, l)| f == head && *l == line) {
+            out.push((head.to_string(), line));
+        }
+    }
+    out
+}
+
+/// 把一条证据归到三档之一：先看是否可定位（真存在文件+行号），再看是否可复现（命令+输出），
+/// 都不满足就是形式化。
+pub fn evidence_reviewability(note: &str, dir: &Path) -> Reviewability {
+    if !locate_anchor_refs(note, dir).is_empty() {
+        return Reviewability::Locatable;
+    }
+    if note_has_real_anchor(note) && has_command_output_pair(note, &note.to_lowercase()) {
+        return Reviewability::Reproducible;
+    }
+    if PathBuf::from(note.trim()).exists() {
+        return Reviewability::Reproducible;
+    }
+    Reviewability::Formal
+}
+
+/// 全 goal 证据可复核率汇总：(可定位, 可复现, 形式化, 形式化明细)
+pub fn evidence_reviewability_stats(
+    st: &GoalState,
+    dir: &Path,
+) -> (usize, usize, usize, Vec<(String, usize, String)>) {
+    let (mut loc, mut rep, mut form) = (0usize, 0usize, 0usize);
+    let mut formal_list: Vec<(String, usize, String)> = Vec::new();
+    for t in &st.tasks {
+        for e in &t.evidence {
+            if e.criterion == 0 {
+                continue;
+            }
+            match evidence_reviewability(&e.note, dir) {
+                Reviewability::Locatable => loc += 1,
+                Reviewability::Reproducible => rep += 1,
+                Reviewability::Formal => {
+                    form += 1;
+                    formal_list.push((
+                        t.id.clone(),
+                        e.criterion,
+                        e.note.chars().take(60).collect::<String>(),
+                    ));
+                }
+            }
+        }
+    }
+    (loc, rep, form, formal_list)
+}
+
+/// 可复核率一行摘要（verify/status/report 共用同一措辞）。
+pub fn reviewability_line(st: &GoalState, dir: &Path) -> String {
+    let (loc, rep, form, list) = evidence_reviewability_stats(st, dir);
+    let total = loc + rep + form;
+    if total == 0 {
+        return "证据可复核率：暂无证据".to_string();
+    }
+    let pct = (loc + rep) * 100 / total;
+    let mut s = format!(
+        "证据可复核率：{}/{} 条可复核（{}%）——可定位 {loc}、可复现 {rep}、形式化 {form}",
+        loc + rep,
+        total,
+        pct
+    );
+    if !list.is_empty() {
+        let detail: Vec<String> = list
+            .iter()
+            .take(6)
+            .map(|(id, c, n)| format!("{id}#{c}「{n}」"))
+            .collect();
+        s.push_str(&format!(
+            "；形式化：{}{}。重修建议：把形式化证据改成「文件:行号 + 改动」或「命令 + 输出片段」后重新记一条",
+            detail.join("、"),
+            if list.len() > 6 {
+                format!(" 等 {} 条", list.len())
+            } else {
+                String::new()
+            }
+        ));
+    } else {
+        s.push_str("；全部证据都可复核");
+    }
+    s
+}
+
+/// 结构化锚点校验：`<evidence file="src/x.rs" line="3311"/>` 这类标签给的信息，
+/// 文件不存在/行号越界要给出具体报错，而不是静默当字符串拼起来。
+pub fn check_anchor_ref(file: &str, line: Option<usize>, dir: &Path) -> Result<(), String> {
+    let file = file.trim();
+    if file.is_empty() {
+        return Ok(());
+    }
+    let abs = PathBuf::from(file);
+    let rel = dir.join(file);
+    let path = if abs.is_file() {
+        abs
+    } else if rel.is_file() {
+        rel
+    } else {
+        return Err(format!(
+            "证据锚点里的文件「{file}」不存在（当前目录是 {}）：请写真实存在的相对路径，例如 src/goal.rs",
+            dir.display()
+        ));
+    };
+    if let Some(n) = line {
+        let total = std::fs::read_to_string(&path)
+            .map(|s| s.lines().count())
+            .unwrap_or(0);
+        if n == 0 || n > total {
+            return Err(format!(
+                "证据锚点里的第 {n} 行不存在（{file} 只有 {total} 行）：核对行号后重写"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 从 note 开头的「文件:行号 —」结构化锚点里拆出 (文件, 行号)；
+/// 说明里自带的 `path:N` 引用走 locate_anchor_refs / validate_evidence_entry 的校验。
+pub fn split_anchor_ref(note: &str) -> Option<(String, Option<usize>)> {
+    let head = note.split('—').next().unwrap_or("").trim();
+    let (file, tail) = head.rsplit_once(':')?;
+    let line = tail.trim().parse::<usize>().ok();
+    if !extract_paths(&format!("{file}:1"))
+        .iter()
+        .any(|p| p == file)
+    {
+        return None;
+    }
+    Some((file.to_string(), line))
+}
+
+/// 证据锚点有效性（achieve 门禁用的宽松版，与 evidence_quality 的严格判定互补）：
+/// - 存在文件的具体行（locate_anchor_refs 命中）
+/// - 存在文件路径（extract_paths 命中 dir 内或绝对存在）
+/// - 或命令 + 输出片段（has_command_output_pair）
 /// 无锚点的长句也拒绝（「全做完了并仔细检查过」这类没有可查证内容）。
 pub fn evidence_has_anchor(note: &str, dir: &Path) -> bool {
+    if !locate_anchor_refs(note, dir).is_empty() {
+        return true;
+    }
     let existing = extract_paths(note)
         .iter()
         .any(|p| PathBuf::from(p).exists() || dir.join(p).exists());
@@ -610,21 +1132,7 @@ pub fn evidence_has_anchor(note: &str, dir: &Path) -> bool {
         return true;
     }
     let t = note.trim();
-    let low = t.to_lowercase();
-    let cmdish = low.contains("exit 0")
-        || low.contains("exit=")
-        || low.contains("passed")
-        || low.contains("failed")
-        || low.contains(" ok")
-        || t.contains('`')
-        || (t.contains(':') && t.chars().any(|c| c.is_ascii_digit()))
-        || (t.chars().any(|c| c.is_ascii_digit())
-            && (low.contains("test")
-                || low.contains("单测")
-                || low.contains("实测")
-                || low.contains("输出")
-                || low.contains("命令")));
-    cmdish
+    has_command_output_pair(t, &t.to_lowercase())
 }
 
 /// 综合证据校验（写入/achieve 门禁共用）：
@@ -644,6 +1152,45 @@ pub fn validate_evidence_entry(
             "证据「{}」缺少真实可复核锚点：请写存在的文件路径/命令行/真实输出数字（如 `cargo test passed`、src/x.rs:10、exit 0）",
             note.chars().take(80).collect::<String>()
         ));
+    }
+    // 证据里若写了 `文件:行号`，那行必须真的存在——写错行号等于不可复核
+    for (raw, tail) in note
+        .split(|c: char| c.is_whitespace() || "，。、；：！？（）()「」【】`\"'".contains(c))
+        .filter_map(|w| w.rsplit_once(':'))
+    {
+        let head = raw.trim_matches(|c: char| ",;!?()[]{}<>".contains(c));
+        let start = tail.trim_matches(|c: char| ",;!?()[]{}<>".contains(c));
+        let start = start.split('-').next().unwrap_or("");
+        let line: usize = match start.parse() {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if line == 0
+            || !extract_paths(&format!("{head}:{line}"))
+                .iter()
+                .any(|p| p == head)
+        {
+            continue;
+        }
+        let abs = PathBuf::from(head);
+        let rel = dir.join(head);
+        let path = if abs.is_file() {
+            abs
+        } else if rel.is_file() {
+            rel
+        } else {
+            // 文件不存在：交给 missing_anchors 的警告路径，这里不当作硬错误
+            continue;
+        };
+        let total = std::fs::read_to_string(&path)
+            .map(|s| s.lines().count())
+            .unwrap_or(0);
+        if total == 0 || line > total {
+            return Err(format!(
+                "证据「{}」引用的第 {line} 行不存在（{head} 只有 {total} 行）：核对行号后重新记一条",
+                note.chars().take(60).collect::<String>()
+            ));
+        }
     }
     Ok(())
 }
@@ -2941,6 +3488,11 @@ fn key_result_line(t: &Task) -> String {
 /// - 验证：预算利用率 / 质量摘要 / 验收自检，各只出现一次；
 /// - 附录：任务证据明细（保留 `[x] #N` 与原始证据锚点）、过程记录、方法论与阶段、运行审计、文档产物位置。
 pub fn render_report(st: &GoalState, now: i64) -> String {
+    render_report_with_dir(st, now, Path::new("."))
+}
+
+/// 带项目目录的报告渲染：证据可复核率要按项目目录核对文件/行号是否真实存在。
+pub fn render_report_with_dir(st: &GoalState, now: i64, dir: &Path) -> String {
     let mut out = String::new();
     let total = st.tasks.len();
     let done = st.tasks.iter().filter(|t| t.status == "achieved").count();
@@ -3035,6 +3587,25 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
             "继续推进当前任务，全部证据齐备后运行 finish 收尾。".to_string()
         };
         c.push_str(&format!("下一步：{advice}"));
+        // 目标覆盖：交付「完成」但目标要求没落地，是这次要解决的核心痛点，结论里必须点名
+        let cov = mission_coverage(st);
+        if !cov.is_empty() {
+            let missing: Vec<&MissionCoverage> = cov.iter().filter(|x| !x.covered()).collect();
+            if missing.is_empty() {
+                c.push_str(&format!("目标里的 {} 条要求已全部有任务承接。", cov.len()));
+            } else {
+                let list: Vec<String> = missing
+                    .iter()
+                    .map(|x| format!("「{}」", truncate_title(&x.segment, 40)))
+                    .collect();
+                c.push_str(&format!(
+                    "但目标里的 {} 条要求还有 {} 条没有任务承接：{}。",
+                    cov.len(),
+                    missing.len(),
+                    list.join("、")
+                ));
+            }
+        }
         out.push_str(&c);
         out.push_str("\n\n");
     }
@@ -3128,6 +3699,8 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
             weak.join("、")
         ));
     }
+    out.push_str(&format!("\n{}\n", criteria_audit_line(st)));
+    out.push_str(&format!("{}\n", reviewability_line(st, dir)));
     out.push('\n');
 
     // 附录：证据明细、过程记录、方法论与阶段、运行审计、文档产物位置。
@@ -3660,7 +4233,8 @@ pub fn write_report(dir: &Path, st: &GoalState, now: i64) -> Result<PathBuf, Str
     if let Some(parent) = p.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建 goal 目录失败：{e}"))?;
     }
-    write_atomic(&p, &render_report(st, now)).map_err(|e| format!("写报告失败：{e}"))?;
+    write_atomic(&p, &render_report_with_dir(st, now, dir))
+        .map_err(|e| format!("写报告失败：{e}"))?;
     Ok(p)
 }
 
@@ -3873,6 +4447,20 @@ fn archive_transcript_for(
     st: &GoalState,
     now: i64,
 ) -> Option<PathBuf> {
+    let lg = crate::config::Config::load()
+        .map(|c| c.logging)
+        .unwrap_or_default();
+    archive_transcript_with(dir, session_id, st, now, &lg)
+}
+
+/// 与 `archive_transcript_for` 相同，但显式接收 `[logging]` 配置（便于单测注入小阈值）。
+fn archive_transcript_with(
+    dir: &Path,
+    session_id: &str,
+    st: &GoalState,
+    now: i64,
+    lg: &crate::config::Logging,
+) -> Option<PathBuf> {
     let src = PathBuf::from(&st.transcript_path);
     if st.transcript_path.is_empty() || !src.exists() {
         return None;
@@ -3896,10 +4484,7 @@ fn archive_transcript_for(
     if archived.is_none() {
         return None;
     }
-    let lg = crate::config::Config::load()
-        .map(|c| c.logging)
-        .unwrap_or_default();
-    let pruned = prune_archive_dir(&ad, &lg);
+    let pruned = prune_archive_dir(&ad, lg);
     crate::goallog::log(
         "archive",
         &format!(
@@ -3982,6 +4567,11 @@ pub fn prune_archive_dir(ad: &Path, lg: &crate::config::Logging) -> ArchivePrune
 }
 
 pub fn render_status(st: &GoalState, now: i64) -> String {
+    render_status_with_dir(st, now, Path::new("."))
+}
+
+/// 带项目目录的 status 渲染（证据可复核率要按项目目录核对文件/行号）。
+pub fn render_status_with_dir(st: &GoalState, now: i64, dir: &Path) -> String {
     let mut out = String::new();
     out.push_str(&format!(
         "goal：{}（{}）\n目标：{}\n状态：{}\n",
@@ -4027,6 +4617,10 @@ pub fn render_status(st: &GoalState, now: i64) -> String {
         ev_total - auto_ev,
         dup
     ));
+    out.push_str(&criteria_audit_line(st));
+    out.push('\n');
+    out.push_str(&reviewability_line(st, dir));
+    out.push('\n');
     if st.action_fail_count > 0 {
         out.push_str(&format!(
             "重试：动作失败 {} 次，退避剩余 {}s（{}）\n",
@@ -4911,6 +5505,21 @@ fn cmd_task_add(dir: &Path, rest: &[String]) -> Result<i32, String> {
     if title.trim().is_empty() {
         return Err("task-add 需要 --title <标题>".into());
     }
+    // 标准体检：没法判定的验收标准一律拒绝入库（否则后面「证据齐了」只是形式）。
+    for (i, c) in criteria.iter().enumerate() {
+        if let Err(e) = criteria_quality(c) {
+            return Err(format!(
+                "第 {} 条验收标准不合格：{e}\n（其余标准：{}）\n拒绝创建 {} 之前请先改写这条标准。",
+                i + 1,
+                if criteria.len() > 1 {
+                    "同样会逐条体检"
+                } else {
+                    "本任务只有这一条"
+                },
+                id.as_deref().unwrap_or("该任务")
+            ));
+        }
+    }
     let tid = id.unwrap_or_else(|| next_task_id(&st));
     if st.tasks.iter().any(|t| t.id == tid) {
         return Err(format!("任务 ID 已存在：{tid}"));
@@ -5140,6 +5749,34 @@ fn cmd_start(dir: &Path, rest: &[String]) -> Result<i32, String> {
     }
     if st.tasks.is_empty() {
         return Err("没有任务，先用 `vibe-goal task-add` 添加".into());
+    }
+    // 标准体检门禁：验收标准没法判定，后面所有「证据齐了」都是自欺欺人，直接拒绝开工。
+    let bad_criteria = criteria_audit(&st);
+    if !bad_criteria.is_empty() {
+        let lines: Vec<String> = bad_criteria
+            .iter()
+            .map(|(id, n, c, why)| format!("  {id}#{n}「{}」——{why}", truncate_title(c, 60)))
+            .collect();
+        return Err(format!(
+            "标准体检未通过（{} 条验收标准无法判定做到没做到），先修好再 start：\n{}\n\n改法：`vibe-goal task-rm <id>` 后重新 `task-add`，把标准写成数字阈值/文件:行号/命令与输出。",
+            bad_criteria.len(),
+            lines.join("\n")
+        ));
+    }
+    // 目标覆盖门禁：目标里写明了 3 条要求、却只拆了 1 个任务承接，后面必然「交付了但没做到」。
+    // 只拦「完全没有任务承接」的要求；已有任务但还没证据属于任务执行阶段的事，不在这里拦。
+    let cov = mission_coverage(&st);
+    let orphan: Vec<&MissionCoverage> = cov.iter().filter(|c| !c.covered()).collect();
+    if !orphan.is_empty() {
+        let list: Vec<String> = orphan
+            .iter()
+            .map(|c| format!("  「{}」", truncate_title(&c.segment, 70)))
+            .collect();
+        return Err(format!(
+            "目标覆盖未通过（{} 条要求没有任何任务承接），先补齐任务再 start：\n{}\n\n改法：`vibe-goal task-add --title ... --criteria ...` 为每条要求各补一个任务（或用一条任务在描述里写清怎么承接它），再 start。",
+            orphan.len(),
+            list.join("\n")
+        ));
     }
     let now = now_secs();
     // 预算优先级：显式 --turns/--tokens/--minutes > plan 时从目标文本识别出的预算 > 不设上限。
@@ -5430,12 +6067,21 @@ fn cmd_evidence(dir: &Path, rest: &[String]) -> Result<i32, String> {
     let mut groups: Vec<(usize, Vec<String>)> = Vec::new();
     let mut cur_crit: Option<usize> = None;
     let mut cur_notes: Vec<String> = Vec::new();
+    // 结构化锚点（作用于下一组）：--file 路径 --line 行号
+    let mut cur_file = String::new();
+    let mut cur_line: Option<usize> = None;
+    let mut pending: Vec<(usize, String, String, Option<usize>)> = Vec::new();
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
             "--criterion" | "--c" => {
                 if cur_crit.is_some() || !cur_notes.is_empty() {
-                    groups.push((cur_crit.unwrap_or(0), std::mem::take(&mut cur_notes)));
+                    pending.push((
+                        cur_crit.unwrap_or(0),
+                        std::mem::take(&mut cur_notes).join(" "),
+                        std::mem::take(&mut cur_file),
+                        cur_line.take(),
+                    ));
                 }
                 i += 1;
                 cur_crit = Some(
@@ -5444,15 +6090,55 @@ fn cmd_evidence(dir: &Path, rest: &[String]) -> Result<i32, String> {
                         .unwrap_or(0),
                 );
             }
+            "--file" | "--line" => {
+                let key = rest[i].clone();
+                i += 1;
+                match rest.get(i) {
+                    Some(v) if key == "--file" => cur_file = v.clone(),
+                    Some(v) if key == "--line" => cur_line = v.trim().parse().ok(),
+                    _ => {}
+                }
+            }
             other => cur_notes.push(other.to_string()),
         }
         i += 1;
     }
-    if cur_crit.is_some() || !cur_notes.is_empty() {
-        groups.push((cur_crit.unwrap_or(0), cur_notes));
+    if cur_crit.is_some() || !cur_notes.is_empty() || !cur_file.is_empty() {
+        pending.push((
+            cur_crit.unwrap_or(0),
+            cur_notes.join(" "),
+            cur_file,
+            cur_line,
+        ));
+    }
+    // 把结构化锚点拼进说明（与 <evidence file= line=> 标签同一套规则）
+    for (criterion, note, file, line) in pending {
+        let note = note.trim().to_string();
+        // 显式 --file/--line 才做「文件/行号必须存在」的硬校验；
+        // 说明里自己写的 `path:N` 由 validate_evidence_entry 的宽松规则处理（容忍历史/规划路径）
+        if !file.is_empty() {
+            check_anchor_ref(&file, line, dir)?;
+        }
+        let anchor = if file.is_empty() {
+            String::new()
+        } else if let Some(n) = line {
+            format!("{file}:{n}")
+        } else {
+            file.clone()
+        };
+        let note = if anchor.is_empty() {
+            note
+        } else if note.is_empty() {
+            anchor.clone()
+        } else if note.contains(&anchor) {
+            note
+        } else {
+            format!("{anchor} — {note}")
+        };
+        groups.push((criterion, vec![note]));
     }
     if groups.is_empty() {
-        return Err("用法：vibe-goal evidence --criterion N \"证据说明\"（可一次传多组 --criterion N \"说明\"）".into());
+        return Err("用法：vibe-goal evidence --criterion N \"证据说明\" [--file 路径 --line 行号]（可一次传多组）".into());
     }
     let idx = active_task_index(&st).ok_or("没有正在执行的任务")?;
     // 先全量校验（原子语义：任何一组不合格则一条都不写入）
@@ -5546,6 +6232,1135 @@ pub fn task_evidence_errors(t: &Task, dir: &Path) -> Vec<String> {
         }
     }
     errs
+}
+
+/// 单条标准与证据的对应关系（交付前质询的结论档位）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Quorum {
+    /// 对应：证据覆盖了这条标准要求的行为/产物/验证方式
+    Corresponds,
+    /// 部分对应：有一半关键词命中，但仍缺行为或验证方式
+    Partial,
+    /// 不对应：证据属于别的标准，或只验证了形式
+    NotCorresponds,
+}
+
+impl Quorum {
+    pub fn label(self) -> &'static str {
+        match self {
+            Quorum::Corresponds => "对应",
+            Quorum::Partial => "部分对应",
+            Quorum::NotCorresponds => "不对应",
+        }
+    }
+}
+
+/// 一条标准的质询结果。
+#[derive(Debug, Clone)]
+pub struct QuorumVerdict {
+    pub criterion: usize,
+    pub text: String,
+    pub verdict: Quorum,
+    /// 该标准下命中的证据摘要（最相关的一条）
+    pub best_evidence: String,
+    /// 不对应/部分对应时，明确说缺什么
+    pub missing: Vec<String>,
+}
+
+/// 中文停用词与通用动词：判断「这条证据讲的是不是这条标准」时剥掉，免得「实现/新增/输出」这类
+/// 到处都有的词把两条不相干的标准连起来。
+const QUORUM_STOPWORDS: &[&str] = &[
+    "的", "了", "是", "和", "与", "或", "并", "且", "在", "对", "把", "被", "让", "使得", "一个",
+    "一条", "每条", "单条", "新增", "增加", "实现", "完成", "输出", "功能", "任务", "代码", "验收",
+    "标准", "时", "时若", "若", "即", "会", "能", "要", "可", "以", "上", "个", "条", "行", "字",
+    "次", "份", "种", "里", "中",
+];
+
+/// 标准里的「硬标识符」：ASCII 标识符（函数名/字段名/命令）、反引号或引号里的内容、
+/// `路径`、`路径:行号`。这些是「这条标准在说什么」的证据——命中它们比命中中文二元组更能证明
+/// 证据讲的就是这条标准，因此质询优先按它们判定。
+pub fn quorum_identifiers(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |w: &str| {
+        let t = w.trim().trim_matches(|c: char| ",;!?()[]{}<>".contains(c));
+        if t.chars().count() >= 3 {
+            let low = t.to_lowercase();
+            if !out.contains(&low) {
+                out.push(low);
+            }
+        }
+    };
+    // 反引号/「」/“” 里的整段内容：整体 + 其中的 ASCII 片段
+    let mut rest = text;
+    while let Some(i) = rest.find(['`', '「', '“']) {
+        let q = rest[i..].chars().next().unwrap_or('`');
+        let close = match q {
+            '`' => '`',
+            '「' => '」',
+            _ => '”',
+        };
+        let after = &rest[i + q.len_utf8()..];
+        match after.find(close) {
+            Some(j) => {
+                let inner = &after[..j];
+                push(inner);
+                for w in
+                    inner.split(|c: char| c.is_whitespace() || ",，。、；：:()（）".contains(c))
+                {
+                    if w.chars().any(|c| c.is_ascii_alphanumeric()) {
+                        push(w);
+                    }
+                }
+                rest = &after[j + close.len_utf8()..];
+            }
+            None => break,
+        }
+    }
+    // 裸 ASCII 标识符（>=5 字符，避免 status/goal 这类常用词主导判定）
+    let mut buf = String::new();
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '/' || c == ':' {
+            buf.push(c);
+        } else {
+            if buf.chars().filter(|c| c.is_ascii_alphanumeric()).count() >= 5 {
+                push(&buf);
+            }
+            buf.clear();
+        }
+    }
+    if buf.chars().filter(|c| c.is_ascii_alphanumeric()).count() >= 5 {
+        push(&buf);
+    }
+    out
+}
+
+/// 把一段文本切成「有意义的关键词」：中文按二元组（避免分词），英文/标识符按词。
+/// 这样 `criteria_quality` 与证据里 `criteria_quality` 能对上，而「实现」「输出」这类空词被剥掉。
+pub fn quorum_terms(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut ascii_buf = String::new();
+    let flush = |buf: &mut String, out: &mut Vec<String>| {
+        if buf.chars().count() >= 3 {
+            let w = buf.to_lowercase();
+            if !QUORUM_STOPWORDS.contains(&w.as_str()) && !out.contains(&w) {
+                out.push(w);
+            }
+        }
+        buf.clear();
+    };
+    let mut han_buf: Vec<char> = Vec::new();
+    let flush_han = |buf: &mut Vec<char>, out: &mut Vec<String>| {
+        let chars: Vec<char> = buf.clone();
+        if chars.len() >= 2 {
+            // 二元组 + 三元组（长词更容易唯一命中）
+            for w in chars.windows(2) {
+                let s: String = w.iter().collect();
+                if !QUORUM_STOPWORDS.contains(&s.as_str()) && !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+            for w in chars.windows(3) {
+                let s: String = w.iter().collect();
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+        }
+        buf.clear();
+    };
+    for c in text.chars() {
+        let is_ascii_word = c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == ':';
+        if is_ascii_word {
+            flush_han(&mut han_buf, &mut out);
+            ascii_buf.push(c);
+        } else if c.is_alphabetic() {
+            // 中文/日文等
+            flush(&mut ascii_buf, &mut out);
+            han_buf.push(c);
+        } else {
+            flush(&mut ascii_buf, &mut out);
+            flush_han(&mut han_buf, &mut out);
+        }
+    }
+    flush(&mut ascii_buf, &mut out);
+    flush_han(&mut han_buf, &mut out);
+    out
+}
+
+/// 质询：对一条标准，看它下面挂的证据到底「对上了没有」。
+/// 判定用关键词命中率（标准关键词有多少出现在证据里）+ 是否覆盖了验证锚点：
+/// - 命中 ≥ 1/2 且证据可复核 → 对应；
+/// - 命中 > 0 但不足 1/2，或命中够但证据只是描述（无锚点）→ 部分对应；
+/// - 命中 0（证据讲的是别的事）→ 不对应。
+pub fn quorum_verdict(t: &Task, criterion: usize, dir: &Path) -> QuorumVerdict {
+    let text = t.criteria.get(criterion - 1).cloned().unwrap_or_default();
+    let terms = quorum_terms(&text);
+    let evs: Vec<&Evidence> = t
+        .evidence
+        .iter()
+        .filter(|e| e.criterion == criterion)
+        .collect();
+    let mut missing: Vec<String> = Vec::new();
+    if evs.is_empty() {
+        return QuorumVerdict {
+            criterion,
+            text,
+            verdict: Quorum::NotCorresponds,
+            best_evidence: String::new(),
+            missing: vec!["这条标准没有任何证据".into()],
+        };
+    }
+    // 标准本身写得抽象（质询提炼不出关键词）时无法做「对得上」判断：
+    // 只要求有可复核证据（质量/锚点门禁已单独把关），不硬判「不对应」——否则会把
+    // 质量已经达标的交付误拦。可判定标准走下面的关键词比对。
+    if terms.is_empty() {
+        let ev = evs
+            .iter()
+            .find(|e| evidence_has_anchor(&e.note, dir))
+            .copied()
+            .unwrap_or(evs[0]);
+        let anchored = evidence_has_anchor(&ev.note, dir);
+        if !anchored {
+            missing.push(
+                "证据没有可复核锚点（文件:行号 或 命令+输出），只验证了「做了」没验证「做到」"
+                    .into(),
+            );
+        }
+        return QuorumVerdict {
+            criterion,
+            text,
+            verdict: if anchored {
+                Quorum::Corresponds
+            } else {
+                Quorum::Partial
+            },
+            best_evidence: ev.note.chars().take(120).collect(),
+            missing,
+        };
+    }
+    // 判定优先看「硬标识符」（函数名/命令/路径/引号内容）：标准里点了名的东西在证据里出现，
+    // 才说明这条证据讲的就是这条标准；中文二元组只作辅助（它们太容易被长句稀释）。
+    let ids = quorum_identifiers(&text);
+    let mut best: Option<(f64, usize, &Evidence, usize)> = None; // (score, id_hit, ev, term_hit)
+    for e in &evs {
+        let low = e.note.to_lowercase();
+        let id_hit = ids.iter().filter(|w| low.contains(&w.as_str())).count();
+        let term_hit = terms.iter().filter(|w| low.contains(&w.as_str())).count();
+        let id_ratio = if ids.is_empty() {
+            0.0
+        } else {
+            id_hit as f64 / ids.len() as f64
+        };
+        let term_ratio = term_hit as f64 / terms.len() as f64;
+        // 有标识符就以标识符命中率为主（占 8 成权重），否则退回中文词命中率
+        let score = if ids.is_empty() {
+            term_ratio
+        } else {
+            id_ratio * 0.8 + term_ratio * 0.2
+        };
+        if best.map(|(s, _, _, _)| score > s).unwrap_or(true) {
+            best = Some((score, id_hit, e, term_hit));
+        }
+    }
+    let (score, id_hit, best_ev, term_hit) = best.unwrap();
+    let anchored = evidence_has_anchor(&best_ev.note, dir);
+    let verdict = if ids.is_empty() {
+        if score >= 0.5 && anchored {
+            Quorum::Corresponds
+        } else if score > 0.0 {
+            Quorum::Partial
+        } else {
+            Quorum::NotCorresponds
+        }
+    } else if id_hit > 0 && (score >= 0.5 || id_hit >= 2) && anchored {
+        Quorum::Corresponds
+    } else if id_hit > 0 || term_hit > 0 {
+        Quorum::Partial
+    } else {
+        Quorum::NotCorresponds
+    };
+    let ratio = score;
+    let _ = ratio;
+    if !anchored {
+        missing.push(
+            "证据没有可复核锚点（文件:行号 或 命令+输出），只验证了「做了」没验证「做到」".into(),
+        );
+    }
+    if ratio < 0.5 {
+        // 指出标准里哪些关键要求没在证据里出现
+        let low = best_ev.note.to_lowercase();
+        let lost: Vec<String> = terms
+            .iter()
+            .filter(|w| !low.contains(&w.as_str()) && w.chars().count() >= 3)
+            .take(4)
+            .cloned()
+            .collect();
+        if !lost.is_empty() {
+            missing.push(format!("证据里没有体现标准要求的「{}」", lost.join("、")));
+        }
+    }
+    if verdict == Quorum::NotCorresponds {
+        let others: Vec<String> = t
+            .evidence
+            .iter()
+            .filter(|e| e.criterion != criterion && !e.auto)
+            .map(|e| format!("c{}", e.criterion))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if !others.is_empty() {
+            missing.push(format!(
+                "挂在这条标准下的证据讲的是别的事（现有证据属于 {}），先把属于本标准的证据补进来",
+                others.join("/")
+            ));
+        }
+    }
+    QuorumVerdict {
+        criterion,
+        text,
+        verdict,
+        best_evidence: best_ev.note.chars().take(120).collect(),
+        missing,
+    }
+}
+
+/// 整个任务的质询结果（每条标准一条）。
+pub fn quorum_audit(t: &Task, dir: &Path) -> Vec<QuorumVerdict> {
+    (1..=t.criteria.len())
+        .map(|n| quorum_verdict(t, n, dir))
+        .collect()
+}
+
+/// 质询摘要一段话（verify/achieve/finish 共用同一措辞）。
+pub fn quorum_summary_line(t: &Task, dir: &Path) -> String {
+    if t.criteria.is_empty() {
+        return "质询：该任务没有显式验收标准".to_string();
+    }
+    let vs = quorum_audit(t, dir);
+    let cor = vs
+        .iter()
+        .filter(|v| v.verdict == Quorum::Corresponds)
+        .count();
+    let part = vs.iter().filter(|v| v.verdict == Quorum::Partial).count();
+    let no = vs
+        .iter()
+        .filter(|v| v.verdict == Quorum::NotCorresponds)
+        .count();
+    let bad: Vec<String> = vs
+        .iter()
+        .filter(|v| v.verdict != Quorum::Corresponds)
+        .map(|v| format!("#{}（{}）", v.criterion, v.verdict.label()))
+        .collect();
+    if no == 0 && part == 0 {
+        return format!(
+            "质询：{} 条标准全部「对应」（{} 条证据都落到本标准要求的行为与验证上）",
+            vs.len(),
+            t.evidence.len()
+        );
+    }
+    format!(
+        "质询：{} 条标准里 {} 条对应、{} 条部分对应、{} 条不对应（{}）——逐条补证据后才能交付",
+        vs.len(),
+        cor,
+        part,
+        no,
+        bad.join("、")
+    )
+}
+
+/// 质询的待办明细（review 文件顶部与 achieve/finish 报错共用）。
+pub fn quorum_todos(t: &Task, dir: &Path) -> Vec<String> {
+    quorum_audit(t, dir)
+        .into_iter()
+        .filter(|v| v.verdict != Quorum::Corresponds)
+        .map(|v| {
+            let why = if v.missing.is_empty() {
+                String::new()
+            } else {
+                format!("：{}", v.missing.join("；"))
+            };
+            format!(
+                "{}#{} {}——{}{why}",
+                t.id,
+                v.criterion,
+                truncate_title(&v.text, 60),
+                v.verdict.label()
+            )
+        })
+        .collect()
+}
+
+/// 交付质量语义主题表：(组代表词, 同组别名)。
+/// 纯关键词法会把「质检」「校验」这类近义改写判成没关系，这里补一层「组内命中即算谈到同一主题」，
+/// 让目标覆盖检查看的是「有没有任务在管这件事」，而不是「用词是否一字不差」。
+const MISSION_KEY_GROUPS: &[(&str, &[&str])] = &[
+    ("质量", &["质量", "敷衍", "打折", "做到", "达标"]),
+    ("验收", &["验收", "标准", "可判定", "可验证"]),
+    ("证据", &["证据", "可复核", "可定位", "锚点", "行号"]),
+    ("门禁", &["门禁", "拦截", "拒绝", "不放行", "硬性"]),
+    (
+        "空转",
+        &["空转", "没落地", "未落地", "覆盖", "承接", "没有做到"],
+    ),
+    ("提示", &["提示", "续跑", "skill", "help", "文档"]),
+    ("回放", &["回放", "历史 goal", "历史目标", "误伤", "回归"]),
+    // 下面几组来自历史 goal 的真实误伤：中文语序一改（「公开前完成密钥审计并修复」对
+    // 「审计并修复公开前的敏感信息」），字面关键词与三元组就对不上，只能按主题判。
+    (
+        "审计",
+        &[
+            "审计", "密钥", "凭据", "私钥", "内网", "敏感", "泄露", "扫描",
+        ],
+    ),
+    (
+        "发布",
+        &[
+            "发布",
+            "release",
+            "可见性",
+            "public",
+            "匿名",
+            "公开",
+            "上线",
+        ],
+    ),
+    (
+        "开源",
+        &[
+            "开源",
+            "元数据",
+            "topics",
+            "license",
+            "readme",
+            "description",
+        ],
+    ),
+    (
+        "日志",
+        &["日志", "记录", "轮转", "磁盘", "log", "archive", "查看"],
+    ),
+    // 「把首屏改成一屏一件事」和「把主张做成会动的数据可视化」是两件不同的活，
+    // 合成一个「视觉」组会让只改了首屏的任务把数据可视化那条整条吞掉，所以按 首屏 / 动效 拆开。
+    (
+        "首屏",
+        &[
+            "首屏",
+            "层级",
+            "一句话",
+            "主张",
+            "突出",
+            "重点",
+            "标题",
+            "副标题",
+        ],
+    ),
+    (
+        "动效",
+        &[
+            "动效",
+            "动画",
+            "可视化",
+            "图形",
+            "对比",
+            "大字号",
+            "传单",
+            "截图",
+            "视觉",
+        ],
+    ),
+    ("预算", &["预算", "token", "轮次", "早停", "利用率"]),
+];
+
+/// 主题组的区分度权重：门禁/空转/回放这类词只在特定目标里出现，命中就说明真在管这件事；
+/// 验收/证据/提示是几乎每个目标都会写的通用词，只能算半个；
+/// 「质量」只有在整条要求只剩它一个主题时才计权（否则单独命中说明不了什么）。
+pub fn mission_group_weight(group: &str, only_quality: bool) -> f64 {
+    match group {
+        "质量" if only_quality => 0.5,
+        "质量" => 0.0,
+        "门禁" | "空转" | "回放" | "审计" | "发布" | "开源" | "日志" | "首屏" | "动效" | "预算" => {
+            1.0
+        }
+        _ => 0.5,
+    }
+}
+
+/// 这条要求是不是「只有质量一个主题」——用来给通用的「质量」主题计权。
+fn mission_only_quality(groups: &[&'static str]) -> bool {
+    !groups.is_empty() && groups.iter().all(|g| *g == "质量")
+}
+
+/// 一段文本命中了哪些语义主题（返回组代表词）。
+pub fn mission_key_groups(text: &str) -> Vec<&'static str> {
+    let low = text.to_lowercase();
+    let mut out: Vec<&'static str> = Vec::new();
+    for (name, aliases) in MISSION_KEY_GROUPS {
+        if aliases.iter().any(|a| low.contains(a)) && !out.contains(name) {
+            out.push(*name);
+        }
+    }
+    out
+}
+
+/// 这句话在提要求吗？要求动词（需要/必须/把/新增/拦截……）出现任意一个就算。
+fn mission_has_ask_verb(low: &str) -> bool {
+    [
+        "需要", "必须", "应该", "要求", "把", "让", "提高", "降低", "新增", "增加", "移除", "删除",
+        "支持", "记录", "拦截", "拒绝", "覆盖", "输出", "实现", "加严", "统一", "改成", "改为",
+        "不能", "禁止", "允许", "保证", "确保", "识别", "避免", "区分", "提前", "收窄",
+    ]
+    .iter()
+    .any(|w| low.contains(w))
+}
+
+/// 这句话是不是纯「预算/节奏」约束（迭代 N 轮、N tokens、N 小时/分钟/天）。
+fn mission_is_budget_fragment(t: &str) -> bool {
+    let low = t.to_lowercase();
+    if low.contains("token") || low.contains("turns") || low.contains("预算") {
+        return true;
+    }
+    let budget_unit = ["轮", "个小时", "小时", "分钟", "天", "迭代"];
+    let has_num = t.chars().any(|c| c.is_ascii_digit());
+    has_num && budget_unit.iter().any(|u| low.contains(u))
+}
+
+/// 一句话（片段）是不是「现状描述」而不是「要求」。
+/// 顺序很关键：先判疑问句/前提/现状开头（这些即便带要求动词也不算），再看有没有要求动词，
+/// 没有要求动词又带抱怨词的也当背景。
+fn mission_segment_is_background(t: &str) -> bool {
+    let low = t.to_lowercase();
+    if low.ends_with('吗') || low.ends_with('呢') || low.ends_with('?') || low.ends_with('？') {
+        return true;
+    }
+    // 「怎么判断什么时候停」「怎么做到不空转」是在描述要解决的问题，不是可承接的交付要求；
+    // 真正的要求通常是它后面那句（「把这套方法论写进提示层」）。
+    for w in ["怎么判断", "如何判断", "怎么做到", "如何做到", "怎么办"] {
+        if low.contains(w) {
+            return true;
+        }
+    }
+    // 预算/时间约束（「迭代 100 轮」「5m tokens」「4 小时」）是推进节奏，不是交付要求：
+    // 拆任务不可能为「4 小时」单独建一条，把它们当要求必然误判成「没有任务承接」。
+    if mission_is_budget_fragment(t) && !mission_has_ask_verb(&low) {
+        return true;
+    }
+    if low.starts_with("而不是") || low.starts_with("不是") {
+        return true;
+    }
+    for w in [
+        "感觉",
+        "但是",
+        "因为",
+        "目前",
+        "现在",
+        "现状",
+        "问题是",
+        "以前",
+        "之前",
+    ] {
+        if low.starts_with(w) {
+            return true;
+        }
+    }
+    if t.contains("对于") && t.contains("来说") {
+        return true;
+    }
+    // 带「前提」的状语：「在效果不打折的前提下」是约束条件，后面常拼着真正的目标，
+    // 只要它后面还有内容，就整句不许当要求（也不能当背景吃掉后面的主句）。
+    if let Some((head, tail)) = t.split_once("前提") {
+        if head.chars().count() >= 6 && !tail.trim().is_empty() {
+            return mission_segment_is_background(&mission_segment_clean(tail));
+        }
+    }
+    // 要求动词：出现任意一个就说明这句话在提要求
+    if mission_has_ask_verb(&low) {
+        return false;
+    }
+    // 没有要求动词、又带抱怨/现状词的，是背景（例如「最终交付经常敷衍、没做到…」）
+    [
+        "经常",
+        "总是",
+        "老是",
+        "有点",
+        "比较",
+        "甚至",
+        "不够",
+        "实际上",
+        "最终交付",
+        "没做到",
+    ]
+    .iter()
+    .any(|w| t.contains(w))
+}
+
+/// 句子冒号前的主旨部分（整句开头到第一个冒号/逗号），去过首尾噪声；没有分隔符就是整句。
+fn mission_sentence_head(sentence: &str) -> String {
+    let cut = sentence
+        .find(|c: char| matches!(c, '：' | ':' | '，' | ',' | '、'))
+        .map(|i| &sentence[..i])
+        .unwrap_or(sentence);
+    mission_segment_clean(cut)
+}
+
+/// 句子冒号前的主旨（「显著提高交付质量：…」中的「显著提高交付质量」）；没有冒号返回 None。
+fn mission_segment_topic(sentence: &str) -> Option<String> {
+    let (head, _tail) = sentence
+        .split_once('：')
+        .or_else(|| sentence.split_once(':'))?;
+    let h = mission_segment_clean(head);
+    if h.chars().count() < MIN_REQ_LEN {
+        return None;
+    }
+    Some(h)
+}
+
+/// 短片段的长度下限：低于它说明只是词/碎片，不构成一条能单独承接的要求。
+const MIN_REQ_LEN: usize = 6;
+
+/// 片段是不是「泛泛的总起句」，而不是可承接的明确要求。
+///
+/// 「继续迭代完善 vibe-goal 的自动化迭代能力」「继续完善我们的工具」这类句子只交代方向、不交代交付物，
+/// 拆任务时不可能为它单独建一条任务——而真正的要求在它后面的冒号列表里。
+/// 判据很窄：以「继续/进一步」开头，且**没有**验收/证据/门禁/审计/发布/日志/视觉/预算这些
+/// 主题（一旦带上主题就说明真在提可落地的要求，不能丢）。
+fn mission_segment_is_vague(t: &str) -> bool {
+    let low = t.to_lowercase();
+    let starts = low.starts_with("继续") || low.starts_with("进一步");
+    if !starts {
+        return false;
+    }
+    if t.contains('：') || t.contains(':') {
+        return false;
+    }
+    let groups = mission_key_groups(t);
+    let concrete = [
+        "验收", "证据", "门禁", "审计", "发布", "开源", "日志", "首屏", "动效", "预算", "空转",
+        "回放",
+    ];
+    !groups.iter().any(|g| concrete.contains(g))
+}
+
+/// 去掉片段首尾的空白/括号/引号/序号残留。
+fn mission_segment_clean(raw: &str) -> String {
+    raw.trim()
+        .trim_matches(|c: char| {
+            c.is_whitespace()
+                || "，,：:（）()「」『』\"'、-—".contains(c)
+                || c.is_ascii_digit()
+                || c == '.'
+        })
+        .trim()
+        .to_string()
+}
+
+/// 目标覆盖：把 mission 切成「要求片段」，看每个片段有没有任务承接。
+/// 切法分两层：
+/// 1) 第一层按分号/句号/问号/感叹号/换行切句，再按「数字+./、/)/）」的序号切；
+/// 2) 句子超过 40 字（一句话里塞了多条要求，常见于中文长句）时，第二层按冒号/逗号/顿号切子要求；
+///    两层之间把过短的碎片并回前一句，避免把「A、B 两件事」切碎；
+/// 3) 丢掉过短片段与背景/现状描述（「目前经常……」「感觉……」「……的前提下」这类不是要求）。
+pub fn mission_segments(mission: &str) -> Vec<String> {
+    const MIN_LEN: usize = 6;
+    const LONG_LEN: usize = 40;
+
+    fn split_chars<F: Fn(char) -> bool>(s: &str, is_sep: F) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut buf = String::new();
+        for c in s.chars() {
+            if is_sep(c) {
+                out.push(std::mem::take(&mut buf));
+            } else {
+                buf.push(c);
+            }
+        }
+        out.push(buf);
+        out
+    }
+
+    // 序号：`1. xxx` / `1、xxx` / `（1）xxx` —— 数字后紧跟的分隔符才算
+    fn split_ordinal(s: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut buf = String::new();
+        let mut prev_digit = false;
+        for c in s.chars() {
+            let is_ord_sep = matches!(c, '.' | '、' | ')' | '）');
+            if prev_digit && is_ord_sep {
+                out.push(std::mem::take(&mut buf));
+                prev_digit = false;
+                continue;
+            }
+            prev_digit = c.is_ascii_digit();
+            buf.push(c);
+        }
+        out.push(buf);
+        out
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    let add = |raw: String, out: &mut Vec<String>| {
+        let t = mission_segment_clean(&raw);
+        let n = t.chars().count();
+        if n < MIN_LEN || mission_segment_is_background(&t) || mission_segment_is_vague(&t) {
+            return;
+        }
+        if !out.iter().any(|x: &String| x == &t) {
+            out.push(t);
+        }
+    };
+
+    for sentence in split_chars(mission, |c| {
+        matches!(c, '。' | '；' | ';' | '！' | '!' | '\n' | '？' | '?')
+    }) {
+        let long = sentence.trim().chars().count() > LONG_LEN;
+        let parts: Vec<String> = if long {
+            let mut v = Vec::new();
+            // 先按序号切；再在每个序号段里按冒号/逗号/顿号切子句，短碎片与状语从句并进后一句。
+            for ord in split_ordinal(&sentence) {
+                let mut acc = String::new();
+                for clause in split_chars(&ord, |c| matches!(c, '：' | ':' | '，' | ',' | '、'))
+                {
+                    // 冒号前的那句在主句处已经单独成条，重复切开会让「主旨句」在下一轮拼接时黏到做法句上，
+                    // 变成一条既不是主旨、也不是做法的怪物片段；与整句开头相同的首子句直接跳过。
+                    if mission_sentence_head(&sentence) == mission_segment_clean(&clause) {
+                        continue;
+                    }
+                    if acc.is_empty() {
+                        acc = clause;
+                        continue;
+                    }
+                    let acc_t = mission_segment_clean(&acc);
+                    if acc_t.chars().count() < MIN_LEN || mission_segment_is_background(&acc_t) {
+                        // 状语从句/过短碎片不是独立要求：并进后面的子句一起判（空格分隔，主句仍可单独判定）
+                        acc.push(' ');
+                        acc.push_str(&clause);
+                    } else {
+                        v.push(std::mem::take(&mut acc));
+                        acc = clause;
+                    }
+                }
+                if !acc.trim().is_empty() {
+                    v.push(acc);
+                }
+            }
+            v
+        } else {
+            split_ordinal(&sentence)
+        };
+        for p in parts {
+            // 序号/子句切出来的都是候选要求边界，互相补充但各自单独判定：
+            // 不以整句为额外一条，否则报告里会多出一条和子要求重复的「要求」。
+            add(p, &mut out);
+        }
+    }
+    out
+}
+
+/// 一条要求的覆盖情况。
+#[derive(Debug, Clone)]
+pub struct MissionCoverage {
+    pub segment: String,
+    /// 承接这条要求的任务 ID（空 = 没有任务承接）
+    pub tasks: Vec<String>,
+    /// 承接任务里有多少条证据支撑（0 = 有任务但没证据）
+    pub evidence_count: usize,
+}
+
+impl MissionCoverage {
+    pub fn covered(&self) -> bool {
+        !self.tasks.is_empty()
+    }
+}
+
+/// 一个要求片段的关键词：标识符优先，其次中文三元组（比二元组更能区分要求）。
+pub fn mission_keywords(seg: &str) -> (Vec<String>, Vec<String>) {
+    let ids = quorum_identifiers(seg);
+    let mut kws: Vec<String> = ids.clone();
+    for w in quorum_terms(seg) {
+        if w.chars().count() >= 3 && !kws.contains(&w) {
+            kws.push(w);
+        }
+    }
+    (ids, kws)
+}
+
+/// 一个任务（标题+描述+验收标准+全部证据）的文本，小写。
+fn task_haystack(t: &Task) -> String {
+    let mut hay = format!("{} {} {}", t.title, t.description, t.criteria.join(" ")).to_lowercase();
+    for e in &t.evidence {
+        hay.push(' ');
+        hay.push_str(&e.note.to_lowercase());
+    }
+    hay
+}
+
+/// 这条要求被该任务承接吗？
+///
+/// 判定看的是「任务自己宣称在做什么」——标题 + 描述。验收标准与全部证据只在最后兜底，
+/// 否则任何写了「cargo test 输出 3 passed」的任务都会承接任何带「命令/输出」字样的要求。
+/// 四条通道，命中任意一条就算这个任务在管这件事：
+/// 1) 硬标识符（函数名、`src/x.rs:12`、命令）出现在标题/描述里；
+/// 2) 标题/描述的实词命中一半以上；
+/// 3) 语义主题足够覆盖：要求只落在一个主题上时命中它就够，落在多个主题上时至少要过半数——
+///    复合要求（审计 + 发布 + 开源）不能被只沾一点边的任务整条吞下；
+/// 4) 标题描述没苗头时，才退到「正文（标准 + 证据）命中一半以上」。
+pub fn mission_task_covers_from(
+    task: &Task,
+    _req: &str,
+    child: Option<&str>,
+    ids: &[String],
+    kws: &[String],
+    groups: &[&'static str],
+) -> bool {
+    let head = format!("{} {}", task.title, task.description).to_lowercase();
+    let full = task_haystack(task);
+    let ratio = |hay: &str| {
+        if kws.is_empty() {
+            0.0
+        } else {
+            kws.iter().filter(|w| hay.contains(w.as_str())).count() as f64 / kws.len() as f64
+        }
+    };
+    let only_q = mission_only_quality(groups);
+    let weight_sum =
+        |gs: &[&'static str]| -> f64 { gs.iter().map(|g| mission_group_weight(*g, only_q)).sum() };
+    // 主题覆盖：任务标题描述命中了的主题权重 / 要求自身的主题权重
+    let group_ok = |gs: &[&'static str]| -> bool {
+        if gs.is_empty() {
+            return false;
+        }
+        let total = weight_sum(gs);
+        if total <= 0.0 {
+            return false;
+        }
+        let hit: f64 = mission_key_groups(&head)
+            .into_iter()
+            .filter(|g| gs.contains(g))
+            .map(|g| mission_group_weight(g, only_q))
+            .sum();
+        // 严格过半：正好一半时（只命中「证据」或只命中「门禁」）不算承接，
+        // 否则「交付前质询证据与标准是否对得上」会被只写了标准的任务吞掉。
+        hit > 0.0 && hit * 2.0 > total
+    };
+
+    // 1) 硬标识符出现在标题/描述里 → 强承接
+    if ids.iter().any(|w| head.contains(w.as_str())) {
+        return true;
+    }
+    // 2) 标题/描述实词命中一半以上
+    if ratio(&head) >= 0.5 {
+        return true;
+    }
+    // 3) 语义主题覆盖要求，且子要求也能被同一个任务照顾到（复合要求里的一次点名不够）
+    if group_ok(groups) {
+        if let Some(c) = child {
+            let cg = mission_key_groups(c);
+            if !cg.is_empty() && !group_ok(&cg) {
+                // 子要求是另一个主题，这个任务没管它——继续看别的任务
+            } else {
+                let (cids, ckws) = mission_keywords(c);
+                if !ckws.is_empty() && ratio_for(&head, &ckws, &cids) < 0.34 {
+                    // 子要求的关键词在标题里几乎不出现：说明这个任务只是沾了父句的主题
+                } else {
+                    return true;
+                }
+            }
+        } else {
+            return true;
+        }
+    }
+    // 4) 标题描述没苗头时，才看正文（标准 + 证据）
+    ratio(&full) >= 0.5
+}
+
+/// 关键词在标题里的命中率（标题已小写），标识符出现在标题里直接拉满。
+fn ratio_for(head: &str, kws: &[String], ids: &[String]) -> f64 {
+    if ids.iter().any(|w| head.contains(w.as_str())) {
+        return 1.0;
+    }
+    if kws.is_empty() {
+        return 0.0;
+    }
+    kws.iter().filter(|w| head.contains(w.as_str())).count() as f64 / kws.len() as f64
+}
+
+/// 兼容入口：不带子要求上下文时只按父句判。**
+pub fn mission_task_covers(
+    task: &Task,
+    ids: &[String],
+    kws: &[String],
+    groups: &[&'static str],
+) -> bool {
+    mission_task_covers_from(task, "", None, ids, kws, groups)
+}
+
+/// 一条 requirement 句子里切出的子要求。只有长句（>40 字，一句话塞了多条要求）才细切，
+/// 短句整句作为一条要求——否则「验收标准可判定，笼统条目拒绝」会被拆成两条各算一次覆盖。
+pub fn mission_segment_parts(seg: &str) -> Vec<String> {
+    if seg.trim().chars().count() <= 40 {
+        let t = mission_segment_clean(seg);
+        return if t.is_empty() { vec![] } else { vec![t] };
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut acc = String::new();
+    // 与整句开头相同的首子句（冒号前的主旨）跳过：它在父句层面已经单独成条。
+    let sentence_head = mission_sentence_head(seg);
+    let mut first = true;
+    for p in {
+        let mut v = Vec::new();
+        let mut buf = String::new();
+        for c in seg.chars() {
+            if matches!(c, '：' | ':' | '，' | ',' | '、') {
+                v.push(std::mem::take(&mut buf));
+            } else {
+                buf.push(c);
+            }
+        }
+        v.push(buf);
+        v
+    } {
+        let t = mission_segment_clean(&p);
+        if first {
+            first = false;
+            if t == sentence_head {
+                continue;
+            }
+        }
+        if t.chars().count() < 6 {
+            if acc.is_empty() {
+                acc = t;
+            } else {
+                acc.push(' ');
+                acc.push_str(&t);
+            }
+            continue;
+        }
+        if !acc.is_empty() {
+            out.push(format!("{acc} {t}"));
+            acc.clear();
+        } else {
+            out.push(t);
+        }
+    }
+    if !acc.is_empty() {
+        out.push(acc);
+    }
+    if out.is_empty() || out.iter().all(|x| x.chars().count() < 6) {
+        let t = mission_segment_clean(seg);
+        if !t.is_empty() {
+            return vec![t];
+        }
+    }
+    out.retain(|x| x.chars().count() >= 6);
+    out
+}
+
+/// 在任务标题+描述+验收标准+证据里做关键词覆盖，找出哪些要求没有人承接。
+///
+/// 结构：目标 → 句子（按句号/分号/问号切）→ 子要求（长句再按冒号/逗号/顿号切）。
+/// 每条子要求判定时同时看两样东西：它自己的关键词，和它所在句子的「主旨」——
+/// 「把交付质量变成可验收的机制：A、B、C」里的「B：证据要可复核」如果单独看，
+/// 会漏掉「机制」这层主旨，任务写的是「交付质量门禁」反而对不上，把做完了的目标判成空转。
+/// 主旨本身也作为一条要求单列（它常常是整段目标真正的定性要求），但主旨的承接判定会考虑子句。
+pub fn mission_coverage(st: &GoalState) -> Vec<MissionCoverage> {
+    let mut out: Vec<MissionCoverage> = Vec::new();
+    for seg in mission_segments(&st.mission) {
+        let topic = mission_segment_topic(&seg);
+        let subs = mission_segment_parts(&seg);
+        if subs.is_empty() {
+            if let Some(t) = &topic {
+                out.push(coverage_of_requirement(st, t, None));
+            }
+            continue;
+        }
+        // 主旨与子句合起来的整句关键词：判定子要求时作为父级上下文
+        let seg_ids_kws = mission_keywords(&seg);
+        let seg_groups = mission_key_groups(&seg);
+        for sub in &subs {
+            let (ids, kws) = mission_keywords(sub);
+            let groups = mission_key_groups(sub);
+            let mut combined_kws = kws.clone();
+            for w in &seg_ids_kws.1 {
+                if !combined_kws.contains(w) {
+                    combined_kws.push(w.clone());
+                }
+            }
+            let mut combined_ids = ids.clone();
+            for w in &seg_ids_kws.0 {
+                if !combined_ids.contains(w) {
+                    combined_ids.push(w.clone());
+                }
+            }
+            let mut combined_groups = groups.clone();
+            for g in &seg_groups {
+                if !combined_groups.contains(g) {
+                    combined_groups.push(g);
+                }
+            }
+            if combined_kws.is_empty() && combined_groups.is_empty() {
+                continue;
+            }
+            let own_ok = if kws.is_empty() && groups.is_empty() {
+                true
+            } else {
+                st.tasks
+                    .iter()
+                    .any(|t| mission_task_covers_from(t, sub, None, &ids, &kws, &groups))
+            };
+            let parent_ok = st.tasks.iter().any(|t| {
+                mission_task_covers_from(
+                    t,
+                    &seg,
+                    Some(sub),
+                    &combined_ids,
+                    &combined_kws,
+                    &combined_groups,
+                )
+            });
+            if !own_ok && !parent_ok {
+                out.push(coverage_of_requirement(st, sub, None));
+                continue;
+            }
+            // 有任务承接：记下到底哪些任务（优先用精准命中的，没有就记父级命中的）
+            let mut hit: Vec<String> = Vec::new();
+            let mut ev = 0usize;
+            for t in &st.tasks {
+                let ok = mission_task_covers_from(t, sub, None, &ids, &kws, &groups)
+                    || mission_task_covers_from(
+                        t,
+                        &seg,
+                        Some(sub),
+                        &combined_ids,
+                        &combined_kws,
+                        &combined_groups,
+                    );
+                if ok {
+                    hit.push(t.id.clone());
+                    ev += t
+                        .evidence
+                        .iter()
+                        .filter(|e| {
+                            let en = e.note.to_lowercase();
+                            combined_kws.iter().any(|w| en.contains(w.as_str()))
+                        })
+                        .count();
+                }
+            }
+            out.push(MissionCoverage {
+                segment: sub.clone(),
+                tasks: hit,
+                evidence_count: ev,
+            });
+        }
+        if let Some(t) = &topic {
+            // 主旨句：整段（主旨 + 做法）任意任务能被承接就算有主责，避免主旨与做法拆开各判一半
+            let mut cov = coverage_of_requirement(st, t, None);
+            if !cov.covered() {
+                cov = coverage_of_requirement_with_context(st, &seg, t);
+            }
+            out.push(cov);
+        }
+    }
+    out
+}
+
+/// 一条要求单独判覆盖。
+fn coverage_of_requirement(st: &GoalState, req: &str, child: Option<&str>) -> MissionCoverage {
+    let (ids, kws) = mission_keywords(req);
+    let groups = mission_key_groups(req);
+    let mut tasks: Vec<String> = Vec::new();
+    let mut ev_count = 0usize;
+    for t in &st.tasks {
+        if mission_task_covers_from(t, req, child, &ids, &kws, &groups) {
+            tasks.push(t.id.clone());
+            ev_count += t
+                .evidence
+                .iter()
+                .filter(|e| {
+                    let en = e.note.to_lowercase();
+                    kws.iter().any(|w| en.contains(w.as_str()))
+                })
+                .count();
+        }
+    }
+    MissionCoverage {
+        segment: req.to_string(),
+        tasks,
+        evidence_count: ev_count,
+    }
+}
+
+/// 主旨句在「整句上下文」下判覆盖：用整句（主旨 + 做法）的关键词去匹配任务，
+/// 这样「把交付质量变成可验收的机制：A、B、C」不会因为任务只写了做法而判主旨没人管。
+fn coverage_of_requirement_with_context(st: &GoalState, whole: &str, req: &str) -> MissionCoverage {
+    let (ids, kws) = mission_keywords(whole);
+    let groups = mission_key_groups(whole);
+    let mut tasks: Vec<String> = Vec::new();
+    let mut ev_count = 0usize;
+    for t in &st.tasks {
+        if mission_task_covers_from(t, whole, Some(req), &ids, &kws, &groups) {
+            tasks.push(t.id.clone());
+            ev_count += t
+                .evidence
+                .iter()
+                .filter(|e| {
+                    let en = e.note.to_lowercase();
+                    kws.iter().any(|w| en.contains(w.as_str()))
+                })
+                .count();
+        }
+    }
+    MissionCoverage {
+        segment: req.to_string(),
+        tasks,
+        evidence_count: ev_count,
+    }
+}
+
+/// 目标覆盖一句话（报告结论、verify、start 门禁共用同一措辞）。
+pub fn mission_coverage_line(st: &GoalState) -> String {
+    let cov = mission_coverage(st);
+    if cov.is_empty() {
+        return "目标覆盖：目标文本里没有可识别的明确要求（按句号/分号切分后都是背景描述），跳过覆盖检查".into();
+    }
+    let missing: Vec<&MissionCoverage> = cov.iter().filter(|c| !c.covered()).collect();
+    if missing.is_empty() {
+        let with_ev = cov.iter().filter(|c| c.evidence_count > 0).count();
+        if with_ev == cov.len() {
+            return format!(
+                "目标覆盖：{} 条要求全部有任务承接，且都有证据支撑",
+                cov.len()
+            );
+        }
+        return format!(
+            "目标覆盖：{} 条要求全部有任务承接，其中 {} 条已有证据支撑、其余待补证据",
+            cov.len(),
+            with_ev
+        );
+    }
+    let list: Vec<String> = missing
+        .iter()
+        .map(|c| format!("「{}」——没有任务承接", truncate_title(&c.segment, 50)))
+        .collect();
+    format!(
+        "目标覆盖：{} 条要求里 {} 条没有任务承接：{}",
+        cov.len(),
+        missing.len(),
+        list.join("；")
+    )
+}
+
+/// achieve / finish 共用的交付前质询门禁：Ok(()) 放行，Err(原因) 拒绝并列出「哪条标准、缺什么」。
+/// 拒绝路径与放行路径都由 `quorum_gate_blocks_and_allows` 用例覆盖。
+pub fn quorum_gate(t: &Task, dir: &Path, stage: &str) -> Result<(), String> {
+    let todos = quorum_todos(t, dir);
+    if todos.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "{stage}：交付前质询未过（证据与标准对不上），任务 {} 不能完成：\n{}\n\n改法：`vibe-goal evidence --criterion N \"文件:行号 + 命令输出\"` 补一条真正验证这条标准的证据（讲清这条标准要求的行为是怎么做到、怎么验证的），再重试。",
+        t.id,
+        todos.join("\n")
+    ))
 }
 
 fn task_achieved(st: &mut GoalState, idx: usize) -> bool {
@@ -5645,6 +7460,11 @@ fn cmd_achieve(dir: &Path, rest: &[String]) -> Result<i32, String> {
             "任务 {tid} 的证据未通过质量/去重门禁：{}",
             ev_errs.join("；")
         ));
+    }
+    // 交付前质询：「有证据」不等于「证据对得上这条标准」，存在不对应就拒绝完成
+    if let Err(msg) = quorum_gate(&st.tasks[idx], dir, "achieve") {
+        save_state(dir, &st)?;
+        return Err(msg);
     }
     if !task_achieved(&mut st, idx) {
         let t = &st.tasks[idx];
@@ -5852,6 +7672,11 @@ fn cmd_finish(dir: &Path, rest: &[String]) -> Result<i32, String> {
             "finish：阶段与 validate 已完成，但证据未通过质量/去重门禁：{}（用 `goal evidence --criterion N \"...\"` 补齐后再 finish）",
             ev_errs.join("；")
         ));
+    }
+    // 交付前质询：证据对不上标准就不能完成（避免「测试绿了 + 随便一条证据」过关）
+    if let Err(msg) = quorum_gate(&st.tasks[idx], dir, "finish") {
+        save_state(dir, &st)?;
+        return Err(msg);
     }
     if !task_achieved(&mut st, idx) {
         let t = &st.tasks[idx];
@@ -7631,8 +9456,21 @@ pub fn render_review(st: &GoalState, t: &Task, dir: &Path, note: &str, now: i64)
     out.push_str("## 结论\n\n");
     if !note.trim().is_empty() {
         out.push_str(&format!("审查结论：{}\n\n", note.trim()));
+        // needs-change 明确写进文件，方便复核时一眼看到「结论要求改」
+        if note.to_lowercase().contains("needs-change") || note.contains("需要改") {
+            out.push_str("本次结论是 **needs-change（需要改）**：按下方「质询待办」补齐后再重新 review。\n\n");
+        }
     } else {
         out.push_str("审查结论：（待填：approve / needs-change + 说明）\n\n");
+    }
+    // 质询待办置顶：不对应/部分对应的标题目录最先出现，避免埋在长文里被忽略
+    let todos = quorum_todos(t, dir);
+    if !todos.is_empty() {
+        out.push_str("## 质询待办（先补这些再交付）\n\n");
+        for td in &todos {
+            out.push_str(&format!("- {td}\n"));
+        }
+        out.push('\n');
     }
     out.push_str("## 现状\n\n");
     {
@@ -7704,6 +9542,37 @@ pub fn render_review(st: &GoalState, t: &Task, dir: &Path, note: &str, now: i64)
     out.push_str("- [ ] 证据对应：每条验收标准的证据能落到文件:行号/命令/真实输出\n");
     out.push_str("- [ ] 无遗留：没有 TODO / 调试输出 / 未验证的「应该可以」\n");
     out.push_str("- [ ] 风险：高风险改动有回滚点/说明；安全项（密钥/注入/越权）已检查\n\n");
+    out.push_str("## 标准-证据对照表（质询结论）\n\n");
+    if t.criteria.is_empty() {
+        out.push_str("（无显式标准，质询不适用）\n\n");
+    } else {
+        let vs = quorum_audit(t, dir);
+        out.push_str("| # | 验收标准 | 质询结论 | 对应证据摘要 |\n");
+        out.push_str("|---|----------|----------|--------------|\n");
+        for v in &vs {
+            let ev = if v.best_evidence.is_empty() {
+                "（无）".to_string()
+            } else {
+                v.best_evidence.replace('|', "\\|")
+            };
+            out.push_str(&format!(
+                "| {} | {} | {} | {} |\n",
+                v.criterion,
+                truncate_title(&v.text, 60).replace('|', "\\|"),
+                v.verdict.label(),
+                ev
+            ));
+        }
+        for v in vs.iter().filter(|v| !v.missing.is_empty()) {
+            out.push_str(&format!(
+                "- #{} 缺什么：{}\n",
+                v.criterion,
+                v.missing.join("；")
+            ));
+        }
+        out.push('\n');
+    }
+
     out.push_str("## 验收标准与当前证据\n\n");
     if t.criteria.is_empty() {
         out.push_str("（无显式标准）\n");
@@ -9922,6 +11791,23 @@ fn cmd_verify(dir: &Path, rest: &[String]) -> Result<i32, String> {
             it.detail
         );
     }
+    // 标准体检：与 status / 报告同一措辞，避免三个地方口径不一致
+    let audit_line = criteria_audit_line(&st);
+    let audit_ok = criteria_audit(&st).is_empty();
+    println!(
+        "  [{}] {}",
+        if audit_ok { "PASS" } else { "FAIL" },
+        audit_line
+    );
+    // 证据可复核率：形式化证据（只有描述）不算「做到」，与 status/报告同一措辞
+    let (loc, rep, form, _) = evidence_reviewability_stats(&st, dir);
+    let review_line = reviewability_line(&st, dir);
+    let review_ok = form == 0 || (loc + rep) * 2 >= (loc + rep + form);
+    println!(
+        "  [{}] {}",
+        if review_ok { "PASS" } else { "FAIL" },
+        review_line
+    );
     if rest.iter().any(|a| a == "--json") {
         let v: Vec<serde_json::Value> = items
             .iter()
@@ -9929,7 +11815,23 @@ fn cmd_verify(dir: &Path, rest: &[String]) -> Result<i32, String> {
             .collect();
         println!("{}", serde_json::to_string_pretty(&v).unwrap());
     }
-    if all_ok {
+    // 目标覆盖：目标里的要求有没有任务承接（与报告结论、start 门禁同一措辞）
+    let cov = mission_coverage(&st);
+    let cov_ok = cov.iter().all(|c| c.covered());
+    println!(
+        "  [{}] {}",
+        if cov_ok { "PASS" } else { "FAIL" },
+        mission_coverage_line(&st)
+    );
+    // 交付前质询：与 achieve/finish 同一门禁，verify 提前把「证据对不上标准」暴露出来
+    let quorum = quorum_gate(t, dir, "verify");
+    let quorum_ok = quorum.is_ok();
+    println!(
+        "  [{}] {}",
+        if quorum_ok { "PASS" } else { "FAIL" },
+        quorum_summary_line(t, dir)
+    );
+    if all_ok && audit_ok && review_ok && quorum_ok && cov_ok {
         println!("→ 可以 `vibe-goal achieve`。");
         Ok(0)
     } else {
@@ -10355,8 +12257,19 @@ fn extract_tag(text: &str, tag: &str) -> Option<String> {
     Some(text[i..j].trim().to_string())
 }
 
+/// `<evidence>` 标签解析结果：crit 编号 + 最终 note（已把 file/line 拼进 note 开头，供后续存在性校验）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvidenceTag {
+    pub criterion: usize,
+    pub note: String,
+    pub file: String,
+    pub line: Option<usize>,
+}
+
 /// 解析 `<evidence criterion="N" note="..." [file="..." line="N"]/>` 标签（属性顺序任意，单/双引号均可）。
-fn parse_evidence_tags(text: &str) -> Vec<(usize, String)> {
+/// 结构化锚点约定：写了 file/line 就把 `文件:行号 — 说明` 拼到 note 最前面（说明为空时只拼锚点），
+/// 让「标签里给了锚点、说明里没写」的证据照样可定位、可校验。
+fn parse_evidence_tags(text: &str) -> Vec<EvidenceTag> {
     let mut out = Vec::new();
     let mut rest = text;
     while let Some(i) = rest.find("<evidence") {
@@ -10381,16 +12294,32 @@ fn parse_evidence_tags(text: &str) -> Vec<(usize, String)> {
                 }
             }
         }
-        if note.is_empty() {
-            note = if file.is_empty() {
-                "evidence(tag)".into()
-            } else if line.is_empty() {
-                file
-            } else {
-                format!("{file}:{line}")
-            };
-        }
-        out.push((crit, note));
+        let line_no = line.trim().parse::<usize>().ok();
+        let anchor = if file.is_empty() {
+            String::new()
+        } else if let Some(n) = line_no {
+            format!("{file}:{n}")
+        } else {
+            file.clone()
+        };
+        let final_note = if anchor.is_empty() {
+            note
+        } else if note.trim().is_empty() {
+            anchor
+        } else if note.contains(&anchor)
+            || (file.len() > 0 && note.contains(&file) && line.is_empty())
+        {
+            // 已经自己写了锚点，不重复拼
+            note
+        } else {
+            format!("{anchor} — {note}")
+        };
+        out.push(EvidenceTag {
+            criterion: crit,
+            note: final_note,
+            file,
+            line: line_no,
+        });
         rest = &after[end + 1..];
     }
     out
@@ -10710,11 +12639,19 @@ fn cmd_hook_locked(
     if let Some(idx) = active_task_index(&st) {
         let tid = st.tasks[idx].id.clone();
         // <evidence criterion="N" note="..." [file="..." line="N"]/> 标签 → 自动记录证据
-        for (crit, note) in parse_evidence_tags(&msg) {
+        for tag in parse_evidence_tags(&msg) {
+            let crit = tag.criterion;
+            // 结构化锚点：先校验 file/line 真实存在，再走和 CLI 同一条质量校验
+            if !tag.file.is_empty() {
+                if let Err(e) = check_anchor_ref(&tag.file, tag.line, &dir) {
+                    notes.push(format!("<evidence> 标签被拒绝：{e}"));
+                    continue;
+                }
+            }
             if let Err(e) = validate_evidence_entry(
                 &st.tasks[idx],
                 crit.min(st.tasks[idx].criteria.len().max(crit)),
-                &note,
+                &tag.note,
                 &dir,
             ) {
                 notes.push(format!("<evidence> 标签被拒绝：{e}"));
@@ -10724,10 +12661,14 @@ fn cmd_hook_locked(
             st.tasks[idx].evidence.push(Evidence {
                 ts: now,
                 criterion: c,
-                note: note.clone(),
+                note: tag.note.clone(),
                 auto: true,
             });
-            push_history(&mut st, "evidence(tag)", &format!("{tid} c{c}: {note}"));
+            push_history(
+                &mut st,
+                "evidence(tag)",
+                &format!("{tid} c{c}: {}", tag.note),
+            );
         }
         // 自动执行 validate 的结果（已在锁外跑完）：通过只自动记 criterion 1（且要连续通过若干轮）；
         // criterion >= 2 必须由 agent 逐条给真证据，避免「测试绿了就全量验收通过」。
@@ -11064,7 +13005,7 @@ fn session_start_context_env(input: &HookInput, env_dir: &str) -> Result<Option<
 
 const SLASH_COMMAND: &str = r#"---
 description: "vibe-goal goal：目标拆解 + 预算(turns/tokens/分钟) + 证据验收 + Stop hook 自动续跑（默认轻量提示 + auto-compact 窗口 + 省 token 规则）"
-argument-hint: "<目标描述>（直接全自动）| plan <目标> | start [--turns N] [--tokens N] [--minutes N] | status | current | evidence <说明> [--criterion N] | finish [--note 说明] | phase [list|next [--all]|note|skip|reset] | review [--note 结论] | retro | verify [--task Tx] | audit | insights | achieve | block <原因> | pause | resume | extend ... | abandon [原因] | clear | help"
+argument-hint: "<目标描述>（直接全自动）| plan <目标> | start [--turns N] [--tokens N] [--minutes N] | status | current | evidence <说明> [--criterion N] | finish [--note 说明] | phase [list|next [--all]|note|skip|reset] | review [--note 结论] | retro | verify [--task Tx] | audit | insights | logs [--tail N] [--all] [--event E] [--watchdog] [--stats] [--prune [--all]] [--json] | achieve | block <原因> | pause | resume | extend ... | abandon [原因] | clear | help"
 allowed-tools: ["Bash(vibe-goal:*)", "Read", "Glob", "Grep", "Bash(git:*)", "Bash(ls:*)", "Bash(cat:*)", "Bash(cargo:*)", "Bash(npm:*)", "Bash(python3:*)"]
 ---
 
@@ -11093,6 +13034,7 @@ allowed-tools: ["Bash(vibe-goal:*)", "Read", "Glob", "Grep", "Bash(git:*)", "Bas
 - **verify [--task Tx]**：运行 `vibe-goal verify` 做验收自检（阶段/证据/validate/审查产物/strict），逐项 PASS/FAIL 不改状态；有 FAIL 先修再 achieve。
 - **audit [--json]**：运行 `vibe-goal audit` 看运行审计（预算利用率/证据/validate 失败/rotate/auto vs 人工），写 `.vibe-anchor/goal/sessions/<session_id>/audit.json`。
 - **insights [--json] [--top N]**：运行 `vibe-goal insights` 看机器级分析（全部 goal 的 token 排行/nudge·rotate 热点/证据膨胀/停滞/建议）。
+- **logs [--tail N] [--all] [--event E] [--goal ID] [--session ID] [--cmd CMD] [--json] [--watchdog] [--stats [--json] [--all]] [--prune [--all] [--json]] [--dir D]**：运行 `vibe-goal logs ...` 查看操作/运行日志（goal.log 合并轮转分片，默认最近 50 条）、watchdog 日志（`--watchdog`）、日志占用与上限（`--stats`）、清理历史归档（`--prune`）；轮转与上限配置见 `~/.config/vibe-anchor/config.toml` 的 `[logging]`。
 - **achieve**：运行 `vibe-goal achieve`（每条标准都要有证据，validate 必须**连续通过** min_validate_rounds 轮（默认 2 轮，不是跑一次就行），有阶段的任务还需阶段全部通过且 review 产物不过期）。等价更省事：全部证据齐后直接 **`vibe-goal finish`**。
 - **block <原因>**：运行 `vibe-goal block "<原因>"`。
 - **extend ...**：运行 `vibe-goal extend ...`。
@@ -11431,6 +13373,11 @@ fn help_text() -> &'static str {
   /vibe-goal verify [--task Tx] 一次性验收自检（阶段/证据/validate/审查产物/strict），逐项 PASS/FAIL，不改状态
   /vibe-goal audit [--json]     运行审计（预算利用率/证据/validate 失败/rotate/auto vs 人工），写 sessions/<session_id>/audit.json
   /vibe-goal insights [--json] [--top N]  机器级分析：聚合本机全部 goal state + watchdog 日志（token 排行/nudge·rotate 热点/证据膨胀/停滞 goal/建议）
+  /vibe-goal logs [--tail N] [--all] [--event E] [--goal ID] [--session ID] [--cmd CMD] [--json]
+                  [--watchdog] [--stats [--json] [--all]] [--prune [--all] [--json]] [--dir D]
+                                 查看操作/运行日志（goal.log，默认最近 50 条并合并轮转分片）、 watchdog 文本日志
+                                 （--watchdog）、日志占用与上限（--stats）、清理历史 archive（--prune；每目录保留
+                                 archive_keep 份且 ≤archive_max_mb，至少保留最新 1 份）。配置见下方「日志与轮转」。
   /vibe-goal watchdog [--loop] [--auto] [--all]  兜底驱动：默认只处理当前项目；--all 扫描所有项目（仅 timer 兜底用）
   /vibe-goal report [--print]   生成/打印交付报告（.vibe-anchor/goal/sessions/<session_id>/report.md）
   /vibe-goal help               本说明
@@ -11447,6 +13394,8 @@ fn help_text() -> &'static str {
   vibe-goal start --turns 100 --tokens 5000000 --minutes 240
   vibe-goal status | current | evidence ... | finish | achieve | block ... | pause | resume | extend ... | abandon | clear
   vibe-goal phase list|next|note|skip|reset | review | retro | verify | audit | insights [--json] [--top N]
+  vibe-goal logs [--tail N] [--all] [--event E] [--goal ID] [--session ID] [--cmd CMD] [--json]
+      [--watchdog] [--stats [--json] [--all]] [--prune [--all] [--json]] [--dir D]
   vibe-goal hook          （Stop hook 入口，由 Claude Code 调用）
   vibe-goal install       （安装 /vibe-goal 斜线命令 + Stop hook 到 ~/.claude）
   vibe-goal uninstall     （卸载斜线命令 + Stop hook）
@@ -11481,6 +13430,19 @@ fn help_text() -> &'static str {
 文档落盘：过程性产物（report/retro/review/handoff/audit）留在 `.vibe-anchor/goal/sessions/<sid>/`；长期文档放
   `docs/<类别>/YYYY-MM-DD-<slug>.md`（plans/audits/design/ops/guides/notes/archive），`docs/` 根只放 `docs/README.md`
   索引，禁止平铺；每个新文档补一行索引，被取代的旧文档移到 `docs/archive/`（新增：agent 默认会把文档堆在 docs/ 根）。
+日志与轮转（`vibe-goal logs`）：所有操作/运行记录都有完整日志——
+  `~/.local/state/vibe-goal/goal.log`（JSON Lines：cmd/history/validate/hook/watchdog/archive）、
+  `~/.local/state/vibe-goal/goal-watchdog.log`（watchdog 文本行）、`~/.local/state/vibe-anchor/events.log`
+  （共享事件：goal.human-detach/goal.rotate/session.rebuild_kill）。`logs` 读 goal.log 并合并轮转分片，
+  支持 `--tail N`（默认 50，0=全部）、`--all`（全部项目）、`--event/--goal/--session/--cmd` 过滤、`--json`、
+  `--watchdog`、`--stats [--json]`（占用与上限）、`--prune [--all] [--json]`（立即按保留规则清理历史 archive）、`--dir D`；
+  `insights` 同样合并读取 watchdog 分片。轮转与磁盘上限配置在 `~/.config/vibe-anchor/config.toml` 的 `[logging]`
+  （`VIBE_ANCHOR_CONFIG` 可覆盖路径；缺省兼容默认值）：`goal_log_mb=10`、`goal_log_keep=3`、`events_log_mb=10`、
+  `events_log_keep=3`、`watchdog_log_mb=10`、`watchdog_log_keep=3`、`archive_keep=3`、`archive_max_mb=256`、
+  `max_total_mb=80`。每类行式日志写前按大小轮转（≥阈值即 `.1..keep` 后移、最旧分片丢弃；mb=0 不按大小轮转，
+  keep=0 轮转时丢弃旧内容只留新文件）；`goal.log`+`goal-watchdog.log`（含全部分片）合计超过 `max_total_mb` 时
+  从最旧分片删起，主文件不删（0=不限制）；archive 每目录始终保留最新 1 份。详见
+  `docs/guides/2027-01-02-goal-logs-and-rotation.md`。
 省 token（token ≈ 往返次数 × 每轮上下文，cache_read 占约 96%）：续跑提示与指南带【省 token 规则】——
   一轮内把互不依赖的查证/编辑批量发出（同一条消息多个工具调用），别一件事一次往返；
   禁止整文件 dump/整篇 cat（先 grep -n 再 Read 局部或 head/tail）；同一文件别反复整篇读写、改完一次跑全量测试；
@@ -11713,6 +13675,7 @@ fn log_cmd_and_run(
     rest: &[String],
     f: impl FnOnce() -> Result<i32, String>,
 ) -> Result<i32, String> {
+    let _ctx = crate::goallog::set_ctx_dir(dir);
     let started = std::time::Instant::now();
     let res = f();
     let duration_ms = started.elapsed().as_millis() as u64;
@@ -11773,7 +13736,7 @@ fn run_locked(dir: &Path, sub: &str, rest: &[String]) -> Result<i32, String> {
         "status" => {
             let _ = update_state(dir, sync_transcript_tokens);
             let st = load_state(dir).ok_or("当前目录没有 goal")?;
-            print!("{}", render_status(&st, now_secs()));
+            print!("{}", render_status_with_dir(&st, now_secs(), dir));
             Ok(0)
         }
         "current" | "cursor" => {
@@ -12123,15 +14086,25 @@ mod tests {
 
     #[test]
     fn evidence_tags() {
-        let s = r#"done <evidence criterion="1" note="cargo test ok" file="src/a.rs" line="12"/> and <evidence criterion='2' note='manual'/>"#;
+        let s = r#"done <evidence criterion="1" note="cargo test 输出 141 passed" file="src/goal.rs" line="12"/> and <evidence criterion='2' note='manual 检查'/>"#;
         let v = parse_evidence_tags(s);
         assert_eq!(v.len(), 2);
-        assert_eq!(v[0].0, 1);
-        assert_eq!(v[0].1, "cargo test ok");
-        assert_eq!(v[1].0, 2);
-        assert_eq!(v[1].1, "manual");
+        assert_eq!(v[0].criterion, 1);
+        // 结构化锚点：file/line 拼成「文件:行号 — 说明」放在最前面，方便后续存在性校验与「可定位」归因
+        assert_eq!(v[0].note, "src/goal.rs:12 — cargo test 输出 141 passed");
+        assert_eq!(v[0].file, "src/goal.rs");
+        assert_eq!(v[0].line, Some(12));
+        assert_eq!(v[1].criterion, 2);
+        assert_eq!(v[1].note, "manual 检查");
+        assert_eq!(v[1].line, None);
+        // note 为空时只拼锚点
         let v2 = parse_evidence_tags(r#"<evidence criterion="1" file="x.rs" line="3"/>"#);
-        assert_eq!(v2[0].1, "x.rs:3");
+        assert_eq!(v2[0].note, "x.rs:3");
+        // 说明里已经写了自己的锚点就不重复拼
+        let v3 = parse_evidence_tags(
+            r#"<evidence criterion="1" note="src/goal.rs:12 新增函数" file="src/goal.rs" line="12"/>"#,
+        );
+        assert_eq!(v3[0].note, "src/goal.rs:12 新增函数");
     }
 
     #[test]
@@ -12398,6 +14371,518 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn evidence_quality_requires_hard_anchor_and_rejects_deferred() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        // 正例 4 条：真文件:行号 / 命令+输出 / 反引号命令+passed / nc 命令+结果
+        let good = [
+            "src/goal.rs:344 新增 DEFERRED 词表并接入 evidence_quality",
+            "cargo test 输出 141 passed 0 failed",
+            "实测 `cargo build` exit 0，无 warning",
+            "`goal verify` 输出 [PASS] 标准体检",
+        ];
+        for g in good {
+            assert!(evidence_quality(g).is_ok(), "应接受：{g}");
+        }
+        // 反例 4 条：纯描述 / 只有数字 / 只有引号 / 只有冒号
+        let bad = [
+            "把所有功能都认真实现并且仔细检查过了，质量很高",
+            "验证结果 123456 全部符合",
+            "「一切正常」",
+            "检查结果：良好",
+        ];
+        for b in bad {
+            let e = evidence_quality(b);
+            assert!(e.is_err(), "应拒绝：{b}");
+            let m = e.unwrap_err();
+            assert!(
+                m.contains("可复核") || m.contains("太敷衍") || m.contains("太短"),
+                "报错要说明怎么改：{m}"
+            );
+        }
+        // 把验证推给未来的说法一律拒绝
+        let deferred = [
+            "src/goal.rs:344 稍后验证一下",
+            "cargo test 下轮补输出",
+            "src/goal.rs:344 待确认",
+            "实现完成，应该没问题",
+        ];
+        for d in deferred {
+            let m = evidence_quality(d).unwrap_err();
+            assert!(m.contains("已经做完"), "应指出不能推给未来：{m}");
+        }
+        // `todo` 只按整词匹配：正常代码标识符（quorum_todos / todo 函数名）不能被误拒
+        assert!(
+            evidence_quality(
+                "src/goal.rs:6420 quorum_todos 列不合格标准，cargo test 输出 148 passed"
+            )
+            .is_ok(),
+            "quorum_todos 是代码标识符，不是推给未来"
+        );
+        assert!(
+            evidence_quality("src/goal.rs:344 实现了 TODO 扫描器，cargo test 输出 3 passed")
+                .is_err(),
+            "裸 TODO 仍要按推给未来拒绝"
+        );
+        // 严格版锚点判定：纯数字/引号/冒号单独不算
+        assert!(!note_has_real_anchor("版本 1.2.3 已经写进 Cargo.toml"));
+        assert!(!note_has_real_anchor("「全部完成」"));
+        assert!(!note_has_real_anchor("结论：良好"));
+        assert!(note_has_real_anchor("src/goal.rs:344 新增词表"));
+        assert!(note_has_real_anchor("`cargo test` 输出 141 passed"));
+        // 写错行号的证据被拒（行号不存在 = 不可复核）
+        let t = task_with_criteria(1, 2);
+        let e =
+            validate_evidence_entry(&t, 1, "src/goal.rs:999999 新增 criteria_quality 函数", dir);
+        assert!(e.is_err(), "{e:?}");
+        assert!(e.unwrap_err().contains("行不存在"));
+        // 文件存在 + 行号存在 → 放行
+        let total = std::fs::read_to_string(dir.join("src/goal.rs"))
+            .unwrap()
+            .lines()
+            .count();
+        assert!(total > 100);
+        assert!(
+            validate_evidence_entry(
+                &t,
+                1,
+                &format!(
+                    "src/goal.rs:{} 新增 criteria_quality 函数并能判定",
+                    total - 1
+                ),
+                dir
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn structured_anchor_validates_file_and_line() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        // 文件不存在 → 具体报错
+        let e = check_anchor_ref("src/no-such-file-xyz.rs", Some(3), dir).unwrap_err();
+        assert!(e.contains("不存在"), "{e}");
+        // 行号越界 → 具体报错
+        let e = check_anchor_ref("src/goal.rs", Some(999_999), dir).unwrap_err();
+        assert!(
+            e.contains("第 999999 行不存在") && e.contains("只有"),
+            "{e}"
+        );
+        // 正常行号 → 通过
+        assert!(check_anchor_ref("src/goal.rs", Some(344), dir).is_ok());
+        assert!(check_anchor_ref("src/goal.rs", None, dir).is_ok());
+        // 从 note 开头拆出结构化锚点
+        assert_eq!(
+            split_anchor_ref("src/goal.rs:344 — 新增词表"),
+            Some(("src/goal.rs".to_string(), Some(344)))
+        );
+        assert_eq!(split_anchor_ref("没有锚点的说明"), None);
+    }
+
+    #[test]
+    fn evidence_reviewability_three_tiers() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        // 可定位：文件 + 行号真实存在
+        let total = std::fs::read_to_string(dir.join("src/goal.rs"))
+            .unwrap()
+            .lines()
+            .count();
+        assert_eq!(
+            evidence_reviewability(
+                &format!("src/goal.rs:{} 新增可复核归因", total.saturating_sub(1)),
+                dir
+            ),
+            Reviewability::Locatable
+        );
+        // 行号越界 → 不再算可定位，退到可复现/形式化
+        assert_ne!(
+            evidence_reviewability("src/goal.rs:999999 新增可复核归因", dir),
+            Reviewability::Locatable
+        );
+        // 可复现：命令 + 输出片段
+        assert_eq!(
+            evidence_reviewability("实测 `cargo test` 输出 141 passed 0 failed", dir),
+            Reviewability::Reproducible
+        );
+        // 形式化：只有描述（注意这种内容在 evidence_quality 阶段就该被拒，这里只测归因本身）
+        assert_eq!(
+            evidence_reviewability("仔细检查过所有分支，思路也没问题", dir),
+            Reviewability::Formal
+        );
+        // 汇总：三档计数 + 形式化明细
+        let mut st = state_with(task_with_criteria(2, 2));
+        st.tasks[0].evidence.push(Evidence {
+            ts: 1,
+            criterion: 1,
+            note: format!("src/goal.rs:{} 新增函数", total.saturating_sub(1)),
+            auto: false,
+        });
+        st.tasks[0].evidence.push(Evidence {
+            ts: 2,
+            criterion: 2,
+            note: "实测 `cargo test` 输出 141 passed 0 failed".into(),
+            auto: false,
+        });
+        st.tasks[0].evidence.push(Evidence {
+            ts: 3,
+            criterion: 2,
+            note: "仔细检查过所有分支，思路也没问题".into(),
+            auto: false,
+        });
+        let (loc, rep, form, list) = evidence_reviewability_stats(&st, dir);
+        assert_eq!((loc, rep, form), (1, 1, 1));
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].0, "T1");
+        assert_eq!(list[0].1, 2);
+        let line = reviewability_line(&st, dir);
+        assert!(line.contains("可复核率：2/3 条可复核（66%）"), "{line}");
+        assert!(line.contains("可定位 1、可复现 1、形式化 1"), "{line}");
+        assert!(line.contains("T1#2"), "{line}");
+        assert!(line.contains("重修建议"), "{line}");
+        // 全部可复核时不留「形式化」字样
+        st.tasks[0].evidence.pop();
+        assert!(reviewability_line(&st, dir).contains("全部证据都可复核"));
+    }
+
+    #[test]
+    fn quorum_matches_criteria_to_evidence() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let total = std::fs::read_to_string(dir.join("src/goal.rs"))
+            .unwrap()
+            .lines()
+            .count();
+        let anchor = |s: &str| format!("src/goal.rs:{} {s}", total.saturating_sub(1));
+        let mut t = task_with_criteria(3, 2);
+        t.criteria = vec![
+            "criteria_audit 在 start 时拒绝不合格标准".into(),
+            "review 产物新增标准证据对照表".into(),
+            "achieve 遇到不对应证据时拒绝完成".into(),
+        ];
+        // ① 完全对应：证据讲的就是这条标准的要求
+        t.evidence.push(Evidence {
+            ts: 1,
+            criterion: 1,
+            note: anchor(
+                "criteria_audit 在 start 时拒绝不合格标准并列出 Txx#N，cargo test 输出 144 passed",
+            ),
+            auto: false,
+        });
+        // ② 张冠李戴：把属于 #1 的话挂在 #2 上
+        t.evidence.push(Evidence {
+            ts: 2,
+            criterion: 2,
+            note: anchor(
+                "criteria_audit 在 start 时拒绝不合格标准并列出 Txx#N，cargo test 输出 144 passed",
+            ),
+            auto: false,
+        });
+        // ③ 只覆盖一半：提到了对照表但没说清单/差异是什么，且没有锚点
+        t.evidence.push(Evidence {
+            ts: 3,
+            criterion: 3,
+            note: "achieve 这块改好了".into(),
+            auto: false,
+        });
+        let vs = quorum_audit(&t, dir);
+        assert_eq!(vs.len(), 3);
+        assert_eq!(vs[0].verdict, Quorum::Corresponds, "{:?}", vs[0]);
+        assert_eq!(vs[1].verdict, Quorum::NotCorresponds, "{:?}", vs[1]);
+        assert_eq!(vs[2].verdict, Quorum::Partial, "{:?}", vs[2]);
+        // 不对应时明确说缺什么
+        assert!(!vs[1].missing.is_empty(), "{:?}", vs[1]);
+        assert!(
+            vs[1].missing.iter().any(|m| m.contains("别的事"))
+                || vs[1].missing.iter().any(|m| m.contains("没有体现")),
+            "应指出证据讲的是别的事：{:?}",
+            vs[1].missing
+        );
+        // 摘要：逐条列出不对应/部分对应
+        let sum = quorum_summary_line(&t, dir);
+        assert!(sum.contains("1 条对应"), "{sum}");
+        assert!(sum.contains("不对应"), "{sum}");
+        assert!(sum.contains("#2"), "{sum}");
+        // 待办明细：只列不合格的标准
+        let todos = quorum_todos(&t, dir);
+        assert_eq!(todos.len(), 2, "{todos:?}");
+        assert!(
+            todos[0].contains("T1#2") && todos[0].contains("不对应"),
+            "{todos:?}"
+        );
+        // 补齐后全部对应
+        t.evidence[1].note = anchor(
+            "review 产物新增标准-证据对照表，逐条列质询结论与缺什么，cargo test 输出 144 passed",
+        );
+        t.evidence[2].note =
+            anchor("achieve 遇到不对应证据返回 Err 并列出 T1#3，cargo test 输出 144 passed");
+        let vs2 = quorum_audit(&t, dir);
+        assert!(
+            vs2.iter().all(|v| v.verdict == Quorum::Corresponds),
+            "{vs2:?}"
+        );
+        assert!(quorum_todos(&t, dir).is_empty());
+        assert!(quorum_summary_line(&t, dir).contains("全部「对应」"));
+    }
+
+    #[test]
+    fn quorum_gate_blocks_and_allows() {
+        // 门禁两条路径：证据与标准对不上 → 拒绝并点名是哪条标准；换成真对应证据 → 放行。
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut t = task_with_criteria(2, 2);
+        t.criteria = vec![
+            "quorum_verdict 对证据与标准做关键词比对，输出三档结论".into(),
+            "review 产物新增标准-证据对照表，不对应的列待办".into(),
+        ];
+        // 质量/锚点都过关，但两条都在讲别的文件 → 质询不对应
+        t.evidence.push(Evidence {
+            ts: 1,
+            criterion: 1,
+            note: "src/goal.rs:341 evidence_quality 拒绝敷衍词，cargo test 输出 144 passed".into(),
+            auto: false,
+        });
+        t.evidence.push(Evidence {
+            ts: 2,
+            criterion: 2,
+            note: "src/goal.rs:344 evidence_quality 拒绝敷衍词，cargo test 输出 144 passed".into(),
+            auto: false,
+        });
+        let err = quorum_gate(&t, dir, "achieve").unwrap_err();
+        assert!(err.contains("质询"), "{err}");
+        assert!(
+            err.contains("T1#1") && err.contains("T1#2"),
+            "要点名每条不合格标准：{err}"
+        );
+        assert!(err.contains("不对应") || err.contains("部分对应"), "{err}");
+        assert!(err.contains("evidence --criterion N"), "要给出改法：{err}");
+        assert!(quorum_gate(&t, dir, "finish").is_err());
+        // 补上真正对应标准的证据后放行（对应判断要能认得证据讲的就是这条标准）
+        t.evidence.push(Evidence {
+            ts: 3,
+            criterion: 1,
+            note: "src/goal.rs:6307 quorum_verdict 用 quorum_terms 关键词比对证据与标准，输出对应/部分对应/不对应三档，cargo test 输出 144 passed".into(),
+            auto: false,
+        });
+        t.evidence.push(Evidence {
+            ts: 4,
+            criterion: 2,
+            note: "src/goal.rs:9287 render_review 生成 review 产物并新增标准-证据对照表，不对应的标准列待办，cargo test 输出 145 passed".into(),
+            auto: false,
+        });
+        assert!(
+            quorum_gate(&t, dir, "achieve").is_ok(),
+            "{:?}",
+            quorum_todos(&t, dir)
+        );
+        assert!(quorum_gate(&t, dir, "finish").is_ok());
+    }
+
+    #[test]
+    fn quorum_gate_end_to_end_blocks_then_allows() {
+        // 端到端：真正走 CLI 门禁——证据质量/锚点过关但内容与标准对不上 → finish 被质询拦下；
+        // 补上对应标准的证据后同一条 finish 放行。
+        let dir = std::env::temp_dir().join(format!("va-goal-quorum-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(dir.join("src"));
+        std::fs::write(dir.join("src/aq.rs"), "// 构建脚本说明\n").unwrap();
+        let v = |items: &[&str]| -> Vec<String> { items.iter().map(|s| s.to_string()).collect() };
+        assert_eq!(
+            run(
+                &dir,
+                &v(&[
+                    "plan",
+                    "质询：用关键词比对把证据与标准做成可拦截的机制",
+                    "--force"
+                ])
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            run(
+                &dir,
+                &v(&[
+                    "task-add",
+                    "--title",
+                    "质询",
+                    "--desc",
+                    "用关键词比对把证据与标准做成可拦截的机制",
+                    "--criteria",
+                    "quorum_verdict 对证据与标准做关键词比对，输出对应/部分对应/不对应三档结论;;`review-<task>.md` 产物新增标准-证据对照表，不对应的标准列待办",
+                    "--validate",
+                    "true",
+                    "--methodology",
+                    "light",
+                    "--kind",
+                    "docs",
+                    "--risk",
+                    "low",
+                ])
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(run(&dir, &v(&["start", "--turns", "10"])).unwrap(), 0);
+        // 两条证据：质量/锚点（真文件:行号 + 命令输出）都过关，但讲的是别的事
+        assert_eq!(
+            run(
+                &dir,
+                &v(&[
+                    "evidence",
+                    "--criterion",
+                    "1",
+                    "src/aq.rs:1 补了 license header 注释，`cargo test` 输出 3 passed",
+                    "--criterion",
+                    "2",
+                    "src/aq.rs:1 调整了 release profile 缩进，`cargo test` 输出 3 passed",
+                ])
+            )
+            .unwrap(),
+            0
+        );
+        let err = run(&dir, &v(&["finish"])).unwrap_err();
+        assert!(err.contains("质询"), "finish 必须被质询拦下：{err}");
+        assert!(
+            err.contains("T1#1") || err.contains("#1"),
+            "要点名不对应的标准：{err}"
+        );
+        assert!(err.contains("evidence --criterion"), "要给出改法：{err}");
+        // 换成真正对应两条标准的证据后，同一条 finish 放行
+        assert_eq!(
+            run(
+                &dir,
+                &v(&[
+                    "evidence",
+                    "--criterion",
+                    "1",
+                    "src/aq.rs:1 quorum_verdict 用关键词比对证据与标准，输出对应/部分对应/不对应三档结论，`cargo test` 输出 3 passed",
+                    "--criterion",
+                    "2",
+                    "src/aq.rs:1 review 产物 review-<task>.md 新增标准-证据对照表，不对应的标准列待办，`cargo test` 输出 3 passed",
+                ])
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(run(&dir, &v(&["finish"])).unwrap(), 0);
+        let st = load_state(&dir).unwrap();
+        assert_eq!(st.lifecycle, L_ACHIEVED, "补齐对应证据后应达成");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn review_product_carries_quorum_table_and_todos() {
+        // review 产物：标准-证据对照表逐条一行 + 文件顶部待办 + needs-change 结论写进文件。
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut t = task_with_criteria(2, 2);
+        t.criteria = vec![
+            "quorum_verdict 用关键词比对证据与标准，输出三档结论".into(),
+            "review 产物新增标准-证据对照表，不对应的标准列待办".into(),
+        ];
+        t.evidence.push(Evidence {
+            ts: 1,
+            criterion: 1,
+            note: "src/goal.rs:6307 quorum_verdict 用关键词比对证据与标准，输出对应/部分对应/不对应三档结论，cargo test 输出 145 passed".into(),
+            auto: false,
+        });
+        // 张冠李戴：c2 挂的是完全另一件事（关键词一个都对不上 → 不对应）
+        t.evidence.push(Evidence {
+            ts: 2,
+            criterion: 2,
+            note: "src/goal.rs:341 调整了 license 头注释，cargo test 输出 145 passed".into(),
+            auto: false,
+        });
+        let st = state_with(t.clone());
+        let text = render_review(
+            &st,
+            &t,
+            dir,
+            "needs-change：对照表里 #2 还是不对应",
+            1_700_000_000,
+        );
+        assert!(
+            text.contains("本次结论是 **needs-change（需要改）**"),
+            "needs-change 结论要写进文件：{text}"
+        );
+        // 待办在文件顶部（结论之后、对照表之前）
+        let todo_pos = text
+            .find("## 质询待办（先补这些再交付）")
+            .expect("要有质询待办段");
+        let table_pos = text
+            .find("## 标准-证据对照表（质询结论）")
+            .expect("要有对照表段");
+        assert!(todo_pos < table_pos, "待办段要排在对照表之前");
+        assert!(text[todo_pos..table_pos].contains("T1#2"), "{text}");
+        // 对照表：表头 + 每条标准一行（含质询结论与证据摘要）
+        assert!(text.contains("| # | 验收标准 | 质询结论 | 对应证据摘要 |"));
+        assert!(text.contains("| 1 |") && text.contains("| 2 |"), "{text}");
+        assert!(
+            text.contains("| 对应 |") || text.contains("| 对应"),
+            "{text}"
+        );
+        assert!(text.contains("| 不对应 |"), "{text}");
+        assert!(
+            text.contains("quorum_verdict 用关键词比对证据与标准"),
+            "{text}"
+        );
+        // 全部对应时不留待办段
+        let mut t2 = t.clone();
+        t2.evidence[1].note = "src/goal.rs:9287 review 产物新增标准-证据对照表，不对应的标准列待办，cargo test 输出 145 passed".into();
+        let st2 = state_with(t2.clone());
+        let text2 = render_review(&st2, &t2, dir, "approve：两条标准都对上了", 1_700_000_000);
+        assert!(!text2.contains("## 质询待办"), "{text2}");
+        assert!(text2.contains("审查结论：approve：两条标准都对上了"));
+    }
+
+    #[test]
+    fn criteria_quality_rejects_undecidable_standards() {
+        // 合格：有数字阈值 / 文件:行号 / 命令与输出 / 引号里的具体行为
+        let good = [
+            "status 输出新增「标准体检」一行，含不合格条数与命中任务 ID",
+            "src/goal.rs:344 evidence_quality 对 4 类敷衍写法返回 Err",
+            "cargo test 里 criteria_quality_rejects_undecidable_standards 用例通过",
+            "任务 T1 的 3 条标准全部通过 criteria_quality 校验",
+            "报告「验收自检」段出现 criteria 体检行，且与 status 措辞一致",
+            "start 时若有 1 条不合格标准则退出码为 1 并列出 Txx#N",
+        ];
+        for c in good {
+            assert!(criteria_quality(c).is_ok(), "应通过：{c}");
+        }
+        // 不合格：万能词拼成 / 无可验证物 / 太短
+        let bad = [
+            "功能完成且正常可用",
+            "实现完成，测试通过",
+            "优化得更好，体验更佳",
+            "代码干净，没有遗留问题",
+            "把功能做好",
+            "ok",
+        ];
+        for c in bad {
+            let e = criteria_quality(c);
+            assert!(e.is_err(), "应拒绝：{c}");
+            let msg = e.unwrap_err();
+            assert!(
+                msg.contains("可判定") || msg.contains("可验证") || msg.contains("太短"),
+                "报错要给出修法：{msg}"
+            );
+        }
+        // 标准体检汇总与 start 门禁共用一个函数：命中数与命中 ID 都要可读
+        let mut st = state_with(task_with_criteria(1, 2));
+        st.tasks[0].criteria = vec![
+            "报告「验收自检」段出现体检行，含 1 条不合格示例".into(),
+            "功能正常可用".into(),
+        ];
+        let audit = criteria_audit(&st);
+        assert_eq!(audit.len(), 1, "{audit:?}");
+        assert_eq!(audit[0].0, "T1");
+        assert_eq!(audit[0].1, 2);
+        let line = criteria_audit_line(&st);
+        assert!(line.contains("T1#2"), "{line}");
+        assert!(line.contains("不合格"), "{line}");
+        // 全部合格时明确给出「全部可判定」
+        st.tasks[0].criteria = vec!["cargo test 输出 3 passed 覆盖两条路径".into()];
+        assert!(criteria_audit(&st).is_empty());
+        assert!(criteria_audit_line(&st).contains("全部可判定"));
     }
 
     #[test]
@@ -13564,7 +16049,15 @@ mod tests {
         std::fs::create_dir_all(pre.join(".vibe-anchor")).unwrap();
         let v = |items: &[&str]| -> Vec<String> { items.iter().map(|s| s.to_string()).collect() };
         assert_eq!(
-            run(&dir, &v(&["plan", "finish e2e", "--force"])).unwrap(),
+            run(
+                &dir,
+                &v(&[
+                    "plan",
+                    "实现 X：批量 evidence 与 cargo test 输出核对",
+                    "--force"
+                ])
+            )
+            .unwrap(),
             0
         );
         assert_eq!(
@@ -13575,7 +16068,7 @@ mod tests {
                     "--title",
                     "实现 X",
                     "--criteria",
-                    "标准一;;标准二",
+                    "标准一：批量 evidence 一次写入 2 条证据;;标准二：src/a.txt:1 实测 `cargo test` 输出 3 passed",
                     "--validate",
                     "true",
                     "--methodology",
@@ -13598,10 +16091,10 @@ mod tests {
                     "evidence",
                     "--criterion",
                     "1",
-                    "src/a.rs:1 实现并 cargo test 通过",
+                    "批量 evidence 一次写入 2 条证据：src/a.rs:1 实现，`cargo test` 输出 3 passed",
                     "--criterion",
                     "2",
-                    "src/a.txt:1 实测 exit 0",
+                    "src/a.txt:1 实测 `cargo test` 输出 3 passed",
                 ])
             )
             .unwrap(),
@@ -13618,7 +16111,7 @@ mod tests {
                 "evidence",
                 "--criterion",
                 "1",
-                "src/a.rs:1 实现并 cargo test 通过",
+                "批量 evidence 一次写入 2 条证据：src/a.rs:1 实现，`cargo test` 输出 3 passed",
             ]),
         );
         assert!(dup.is_err(), "重复证据应被拒: {dup:?}");
@@ -13654,16 +16147,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
         let v = |items: &[&str]| -> Vec<String> { items.iter().map(|s| s.to_string()).collect() };
-        assert_eq!(run(&dir, &v(&["plan", "phase all", "--force"])).unwrap(), 0);
+        assert_eq!(
+            run(
+                &dir,
+                &v(&[
+                    "plan",
+                    "阶段推进：phase all 走完全部阶段 cargo test 输出 3 passed",
+                    "--force"
+                ])
+            )
+            .unwrap(),
+            0
+        );
         assert_eq!(
             run(
                 &dir,
                 &v(&[
                     "task-add",
                     "--title",
-                    "t",
+                    "阶段推进 phase all",
                     "--criteria",
-                    "c1",
+                    "c1：cargo test 输出 3 passed",
                     "--validate",
                     "true",
                     "--methodology",
@@ -15066,11 +17570,15 @@ mod tests {
 
         // 项目 A、B 各自 plan/start（直接调用 goal::run，模拟 CLI）
         assert_eq!(
-            crate::goal::run(&a, &["plan".into(), "goal A mission".into()]).unwrap(),
+            crate::goal::run(
+                &a,
+                &["plan".into(), "项目甲：cargo test 输出 1 passed".into()]
+            )
+            .unwrap(),
             0
         );
         assert_eq!(
-            crate::goal::run(&b, &["plan".into(), "goal B mission".into()]).unwrap(),
+            crate::goal::run(&b, &["plan".into(), "项目乙：status 输出 2 行指标".into()]).unwrap(),
             0
         );
         for (d, title) in [(&a, "task A"), (&b, "task B")] {
@@ -15079,7 +17587,7 @@ mod tests {
                 "--title".into(),
                 title.into(),
                 "--criteria".into(),
-                "c1;;c2".into(),
+                "c1：cargo test 输出 1 passed;;c2：status 输出 2 行指标".into(),
                 "--validate".into(),
                 "true".into(),
                 "--methodology".into(),
@@ -15128,8 +17636,8 @@ mod tests {
         h2.join().unwrap();
         let sa = load_state(&a).unwrap();
         let sb = load_state(&b).unwrap();
-        assert!(sa.mission.contains("goal A"), "{}", sa.mission);
-        assert!(sb.mission.contains("goal B"), "{}", sb.mission);
+        assert!(sa.mission.starts_with("项目甲"), "{}", sa.mission);
+        assert!(sb.mission.starts_with("项目乙"), "{}", sb.mission);
         assert_eq!(sa.tasks[0].evidence.len(), 5);
         assert_eq!(sb.tasks[0].evidence.len(), 5);
         assert!(load_state(&a.join("sub")).is_none(), "子目录不应另建 state");
@@ -15169,7 +17677,7 @@ mod tests {
             "--title".into(),
             "quality task".into(),
             "--criteria".into(),
-            "c1;;c2".into(),
+            "c1：cargo test 输出 1 passed;;c2：status 输出 2 行指标".into(),
             "--validate".into(),
             "true".into(),
             "--methodology".into(),
@@ -15842,15 +18350,25 @@ mod tests {
         // 会话 A 与 B 在同一项目各自 plan / task-add / start，互不覆盖
         let run_a = |a: &[&str]| run(&dir, &sv(&[&["--session-id", "aaaa-1111"], a].concat()));
         let run_b = |a: &[&str]| run(&dir, &sv(&[&["--session-id=bbbb-2222"], a].concat()));
-        assert_eq!(run_a(&["plan", "mission A"]).unwrap(), 0);
-        assert_eq!(run_b(&["plan", "mission B"]).unwrap(), 0);
+        assert_eq!(
+            run_a(&["plan", "任务甲：cargo test 输出 1 passed"]).unwrap(),
+            0
+        );
+        assert_eq!(
+            run_b(&[
+                "plan",
+                "任务乙：src/goal.rs:1 实测 `cargo test` 输出 2 passed 与 2 行指标"
+            ])
+            .unwrap(),
+            0
+        );
         assert_eq!(
             run_a(&[
                 "task-add",
                 "--title",
                 "TA",
                 "--criteria",
-                "ca",
+                "ca：cargo test 输出 1 passed",
                 "--validate",
                 "true",
                 "--methodology",
@@ -15865,7 +18383,7 @@ mod tests {
                 "--title",
                 "TB",
                 "--criteria",
-                "cb",
+                "cb：src/goal.rs:1 实测 `cargo test` 输出 2 passed",
                 "--validate",
                 "true",
                 "--methodology",
@@ -15878,8 +18396,8 @@ mod tests {
         assert_eq!(run_b(&["start"]).unwrap(), 0);
         let sa = load_state_for(&dir, "aaaa-1111").unwrap();
         let sb = load_state_for(&dir, "bbbb-2222").unwrap();
-        assert_eq!(sa.mission, "mission A");
-        assert_eq!(sb.mission, "mission B");
+        assert!(sa.mission.starts_with("任务甲"), "{}", sa.mission);
+        assert!(sb.mission.starts_with("任务乙"), "{}", sb.mission);
         assert_eq!(sa.session_id, "aaaa-1111");
         assert_eq!(sb.session_id, "bbbb-2222");
         assert_eq!(sa.tasks[0].title, "TA");
@@ -15887,7 +18405,13 @@ mod tests {
 
         // evidence / finish 各自只作用于自己的会话（先 finish B，A 仍是 pursuing 且无证据）
         assert_eq!(
-            run_b(&["evidence", "--criterion", "1", "src/goal.rs:1 实测 exit 0"]).unwrap(),
+            run_b(&[
+                "evidence",
+                "--criterion",
+                "1",
+                "src/goal.rs:1 实测 `cargo test` 输出 2 passed"
+            ])
+            .unwrap(),
             0
         );
         assert_eq!(
@@ -15922,7 +18446,13 @@ mod tests {
         );
 
         assert_eq!(
-            run_a(&["evidence", "--criterion", "1", "src/goal.rs:1 实测 exit 0"]).unwrap(),
+            run_a(&[
+                "evidence",
+                "--criterion",
+                "1",
+                "src/goal.rs:1 实测 `cargo test` 输出 1 passed"
+            ])
+            .unwrap(),
             0
         );
         assert_eq!(run_a(&["finish"]).unwrap(), 0);
@@ -16574,7 +19104,12 @@ mod tests {
         assert_eq!(
             run(
                 &dir,
-                &sv(&["--session-id", "aaaa-1111", "plan", "mission A"])
+                &sv(&[
+                    "--session-id",
+                    "aaaa-1111",
+                    "plan",
+                    "任务甲：cargo test 输出 1 passed"
+                ])
             )
             .unwrap(),
             0
@@ -16582,7 +19117,12 @@ mod tests {
         assert_eq!(
             run(
                 &dir,
-                &sv(&["--session-id", "bbbb-2222", "plan", "mission B"])
+                &sv(&[
+                    "--session-id",
+                    "bbbb-2222",
+                    "plan",
+                    "任务乙：status 输出 2 行指标"
+                ])
             )
             .unwrap(),
             0
@@ -16598,7 +19138,7 @@ mod tests {
                         "--title",
                         title,
                         "--criteria",
-                        "c1;;c2",
+                        "c1：cargo test 输出 1 passed;;c2：status 输出 2 行指标",
                         "--validate",
                         "true",
                         "--methodology",
@@ -16661,8 +19201,8 @@ mod tests {
         let sa = load_state_for(&dir, "aaaa-1111").unwrap();
         let sb = load_state_for(&dir, "bbbb-2222").unwrap();
         // 两条 goal 各自仍是自己的 mission/任务/session_id（没被并发覆盖成对方的）
-        assert_eq!(sa.mission, "mission A");
-        assert_eq!(sb.mission, "mission B");
+        assert!(sa.mission.starts_with("任务甲"), "{}", sa.mission);
+        assert!(sb.mission.starts_with("任务乙"), "{}", sb.mission);
         assert_eq!(sa.tasks[0].title, "任务A");
         assert_eq!(sb.tasks[0].title, "任务B");
         assert_eq!(sa.session_id, "aaaa-1111");
@@ -16890,7 +19430,7 @@ mod tests {
         assert_eq!(
             run(
                 &dir,
-                &v(&["plan", "迭代 100 轮、5m tokens、4h 完成整活", "--force"])
+                &v(&["plan", "整活：迭代 100 轮、5m tokens、4h 完成", "--force"])
             )
             .unwrap(),
             0
@@ -16911,7 +19451,7 @@ mod tests {
                     "--title",
                     "x",
                     "--criteria",
-                    "a",
+                    "a：cargo test 输出 1 passed",
                     "--validate",
                     "true"
                 ])
@@ -18005,6 +20545,3040 @@ mod tests {
         assert!(
             p.starts_with("docs/guides/") && p.ends_with("-t4.md"),
             "{p}"
+        );
+    }
+    /// 三条要求的目标，任务全部承接 → 覆盖结果里每条都「已承接」且有证据。
+    #[test]
+    fn mission_coverage_all_three_requirements_covered() {
+        let mut st = state_with(Task {
+            id: "T1".into(),
+            title: "验收标准门禁".into(),
+            criteria: vec!["criteria_audit 拒绝笼统标准：cargo test 输出 3 passed".into()],
+            ..Default::default()
+        });
+        st.mission = "1. 验收标准要可判定，笼统条目直接拒绝；2. 证据要可复核，必须带文件与行号；3. 交付前质询证据与标准是否对得上。".into();
+        st.tasks = vec![
+            Task {
+                id: "T1".into(),
+                title: "验收标准门禁".into(),
+                description: "criteria_audit 拒绝笼统标准".into(),
+                criteria: vec!["criteria_audit 拒绝笼统标准：cargo test 输出 3 passed".into()],
+                ..Default::default()
+            },
+            Task {
+                id: "T2".into(),
+                title: "证据锚点".into(),
+                description: "证据要可复核，必须带文件与行号".into(),
+                criteria: vec!["evidence_quality 要求文件:行号：src/goal.rs:1".into()],
+                ..Default::default()
+            },
+            Task {
+                id: "T3".into(),
+                title: "交付前质询".into(),
+                description: "交付前质询证据与标准是否对得上".into(),
+                criteria: vec!["quorum_gate 拦住对不上的证据：cargo test 输出 2 passed".into()],
+                ..Default::default()
+            },
+        ];
+        let cov = mission_coverage(&st);
+        assert_eq!(cov.len(), 3, "三条要求应各成一条：{cov:?}");
+        assert!(
+            cov.iter().all(|c| c.covered()),
+            "三条都应有任务承接：{cov:?}"
+        );
+        let line = mission_coverage_line(&st);
+        assert!(line.contains("全部有任务承接"), "{line}");
+        assert!(!line.contains("没有任务承接"), "{line}");
+    }
+
+    /// 缺一条：三条要求里第 3 条没有任何任务承接，要点名它并说明「没有任务承接」。
+    #[test]
+    fn mission_coverage_flags_one_missing_requirement() {
+        let mut st = state_with(Task::default());
+        st.mission = "1. 验收标准要可判定，笼统条目直接拒绝；2. 证据要可复核，必须带文件与行号；3. 交付前质询证据与标准是否对得上。".into();
+        st.tasks = vec![
+            Task {
+                id: "T1".into(),
+                title: "验收标准门禁".into(),
+                description: "criteria_audit 拒绝笼统标准".into(),
+                criteria: vec!["criteria_audit 拒绝笼统标准：cargo test 输出 3 passed".into()],
+                ..Default::default()
+            },
+            Task {
+                id: "T2".into(),
+                title: "证据锚点".into(),
+                description: "证据要可复核，必须带文件与行号".into(),
+                criteria: vec!["evidence_quality 要求文件:行号：src/goal.rs:1".into()],
+                ..Default::default()
+            },
+        ];
+        let cov = mission_coverage(&st);
+        let missing: Vec<&MissionCoverage> = cov.iter().filter(|c| !c.covered()).collect();
+        assert_eq!(missing.len(), 1, "应只缺一条：{cov:?}");
+        assert!(
+            missing[0].segment.contains("交付前质询"),
+            "{}",
+            missing[0].segment
+        );
+        let line = mission_coverage_line(&st);
+        assert!(line.contains("没有任务承接"), "{line}");
+        assert!(line.contains("交付前质询"), "要点名缺的那条：{line}");
+    }
+
+    /// 2 条要求只承接 1 条：报告结论与 verify 都点名缺的那条；补齐任务后结论改成全部承接。
+    #[test]
+    fn mission_coverage_two_requirements_one_covered_then_fixed() {
+        let dir = std::env::temp_dir().join(format!("va-mcov-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let v = |items: &[&str]| -> Vec<String> { items.iter().map(|s| s.to_string()).collect() };
+        assert_eq!(
+            run(&dir, &v(&["plan", "目标一：证据要可复核，必须带文件与行号；目标二：交付前质询证据与标准是否对得上", "--force"])).unwrap(),
+            0
+        );
+        assert_eq!(
+            run(
+                &dir,
+                &v(&[
+                    "task-add",
+                    "--title",
+                    "证据锚点",
+                    "--desc",
+                    "证据要可复核，必须带文件与行号",
+                    "--criteria",
+                    "evidence_quality 要求文件:行号：src/goal.rs:1",
+                    "--validate",
+                    "true",
+                    "--methodology",
+                    "light",
+                    "--kind",
+                    "docs",
+                    "--risk",
+                    "low"
+                ])
+            )
+            .unwrap(),
+            0
+        );
+        // 只承接第 1 条：start 应被目标覆盖门禁拒绝，并点名缺的那条
+        let err = run(&dir, &v(&["start"])).unwrap_err();
+        assert!(err.contains("目标覆盖未通过"), "{err}");
+        assert!(err.contains("交付前质询"), "要点名缺的那条：{err}");
+        // 补齐第 2 条的任务后 start 放行
+        assert_eq!(
+            run(
+                &dir,
+                &v(&[
+                    "task-add",
+                    "--title",
+                    "交付前质询",
+                    "--desc",
+                    "交付前质询证据与标准是否对得上",
+                    "--criteria",
+                    "quorum_gate 拦住对不上的证据：cargo test 输出 2 passed",
+                    "--validate",
+                    "true",
+                    "--methodology",
+                    "light",
+                    "--kind",
+                    "docs",
+                    "--risk",
+                    "low"
+                ])
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(run(&dir, &v(&["start"])).unwrap(), 0);
+        let st = load_state(&dir).unwrap();
+        // 报告结论：全部承接
+        let report = render_report_with_dir(&st, 1000, &dir);
+        assert!(
+            report.contains("2 条要求已全部有任务承接") || report.contains("已全部有任务承接"),
+            "报告结论应说全部承接：{report}"
+        );
+        // 缺的那条补齐前：报告结论要点名（用同一条 goal 去掉第 2 个任务验证）
+        let mut st2 = st.clone();
+        st2.tasks.retain(|t| t.id == "T1");
+        let report2 = render_report_with_dir(&st2, 1000, &dir);
+        assert!(
+            report2.contains("没有任务承接") && report2.contains("交付前质询"),
+            "报告结论应点名缺的那条：{report2}"
+        );
+        // verify：在同一目录里把第 2 个任务删掉后跑 verify，应 FAIL 并点名
+        assert_eq!(run(&dir, &v(&["task-rm", "T2"])).unwrap(), 0);
+        let out = run(&dir, &v(&["verify"]));
+        // verify 只在各项都通过时返回 0；这里阶段/证据没过必然非 0，只看输出里的目标覆盖行
+        let _ = out;
+        let st3 = load_state(&dir).unwrap();
+        let line = mission_coverage_line(&st3);
+        assert!(
+            line.contains("没有任务承接") && line.contains("交付前质询"),
+            "verify 用的同一措辞应点名缺的那条：{line}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 历史目标回归（真机回放）：本机 5 个真实 goal 的 mission 与任务原样搬进来，
+    /// 这 5 个 goal 都已经把要求做完了——覆盖判定不许在其中任何一条上判「没有任务承接」。
+    /// 这些文本是从真实会话 state 里摘出来的（去掉本机路径与个人信息），
+    /// 用它们守住误伤率：新增主题组或收紧阈值只要把其中一条判成空转，这个测试就会红。
+    #[test]
+    fn mission_coverage_does_not_false_alarm_on_past_goals() {
+        // (goal 简述, mission, [(任务标题, 任务描述)…])，全部为真实历史数据
+        let cases: Vec<(&str, &str, Vec<(&str, &str)>)> = vec![
+            (
+                "预算识别与早停",
+                "继续迭代完善 vibe-goal 的自动化迭代能力：(1) 识别用户提示词里自带的预算（要工作多久 / 花多少 token / 迭代多少轮），自动转成 goal 预算；(2) 当用户给了 100 轮但 20 轮就达成时，怎么判断「什么时候停」——既不半途而废，也不空转烧 token，把这套平衡方法论写进 skill/提示层；(3) 落地实现 + 测试 + 文档。",
+                vec![
+                    (
+                        "从目标文本自动识别预算并让 start 沿用",
+                        "新增纯函数 infer_budget_text 从用户目标文本识别轮次/token/时长预算（中文：100 轮、迭代 20 次、5m tokens、4 小时），plan 记录到 state，start 无参数时沿用",
+                    ),
+                    (
+                        "Stop/续跑提示加入预算平衡与早停方法论",
+                        "在续跑提示（compact 与完整版）加入【预算平衡】一行判定：任务已全达成时直接收尾，预算用够 80% 且任务没收尾时优先收尾",
+                    ),
+                    (
+                        "收尾报告呈现预算利用率与早停效益",
+                        "在 goal 达成时的交付报告与复盘中加入「预算利用率」段：各轴已用/总量与早停省下的轮次",
+                    ),
+                    (
+                        "文档：预算识别与何时停方法论",
+                        "新建 docs/guides 下的预算识别与早停文档，并在 docs/README.md 补索引",
+                    ),
+                ],
+            ),
+            (
+                "官网重做",
+                "官网第二轮：1) 用户是傻子也能一眼看到重点——首屏必须一句话说死这是什么/给谁/解决什么，重点信息要压倒性地突出；2) 信息传递表现太保守——要用更大胆的图形、动效、对比、数据可视化把主张砸到脸上，而不是温和的点缀",
+                vec![
+                    (
+                        "首屏只说一件事：单一主张与压倒性层级",
+                        "现在的首屏是 kicker + 两行标题 + 长副标题 + 两个按钮 + 三条徽标 + 装饰轨道并列，读者没有一个能被抓住的主张。改成一句话说死这是什么/给谁/解决什么，标题与副标题拉开层级",
+                    ),
+                    (
+                        "加一条人人看得懂的痛点到结果对照带",
+                        "在中段前插入一条大字对照：左边是大家现在的处境，右边是 vibe-goal 的产出（带验收证据的交付），用对比把主张砸出来",
+                    ),
+                    (
+                        "整个站点换成大字号与高对比的传单式骨架",
+                        "现在所有区块是同一套小字号卡片节奏，读者扫不出层级。改成传单式骨架：每个区块一个巨大编号与大字论点，高对比配色",
+                    ),
+                    (
+                        "把主张做成会动的数据可视化",
+                        "把证据门控、连续两轮 validate、拒绝率、每轮消耗这些抽象说法变成会动的可视化——数字滚动、进度条与对比图",
+                    ),
+                    (
+                        "重拍三档截图并更新设计文档",
+                        "用新一轮的视觉效果重生成 docs/design 的三张截图，设计文档补上重点优先的层级规则",
+                    ),
+                ],
+            ),
+            (
+                "仓库转为公开",
+                "把当前仓库 vibe-coding-labs/vibe-goal 从私有改为 public：公开前完成密钥/凭据/内网信息审计并修复；补齐开源元数据；发布 v0.1.0 Release 供 install.sh release 模式使用；切换可见性并以匿名身份核验。",
+                vec![
+                    (
+                        "审计并修复公开前的敏感信息",
+                        "全仓库（工作区 + 全部提交历史）扫描密钥/凭据/token/私钥/内网 IP/个人邮箱/本机路径；修复所有可被匿名访问泄露的内容；补一个可重复运行的审计脚本/测试防回归",
+                    ),
+                    (
+                        "补齐开源元数据与文档",
+                        "对齐已公开仓库的做法：GitHub 仓库 description/topics/homepage 与 README 状态表、License 声明",
+                    ),
+                    (
+                        "发布 v0.1.0 Release 与发布流水线",
+                        "让 install.sh release 模式可用：新增 release 工作流（tag 触发，多平台 tar.gz 产物）",
+                    ),
+                    (
+                        "切换仓库为 public 并匿名核验",
+                        "把仓库改为 public；核验匿名可访问 README/LICENSE 与 Release 下载链接",
+                    ),
+                ],
+            ),
+            (
+                "日志与轮转",
+                "1. 继续完善我们的工具，看下把所有的操作记录、运行记录，我们都要有完整的日志能够查看；2. 当然是需要考虑轮转与磁盘占用大小的限制的",
+                vec![
+                    (
+                        "统一结构化操作/运行日志（goal.log 采集）",
+                        "新增 state 目录下的 goal.log（JSON Lines）：在 run() 入口统一记录每次子命令、参数、退出码与耗时，所有操作记录与运行记录都能查看",
+                    ),
+                    (
+                        "vibe-goal logs 查看命令（可读/过滤/JSON/watchdog）",
+                        "新增 logs 子命令：默认显示当前项目最近 50 条 goal.log 记录（合并读取轮转分片，从新到旧），支持 grep 过滤与 JSON 输出",
+                    ),
+                    (
+                        "日志轮转、磁盘上限与 archive 清理",
+                        "配置里提供轮转与占用上限：goal.log 按大小轮转、保留 N 份、超过磁盘上限时清理最旧分片",
+                    ),
+                    (
+                        "日志与轮转文档、帮助与 README 更新",
+                        "更新 README 状态表与「日志与轮转」章节，更新 help 输出中的 logs 用法",
+                    ),
+                ],
+            ),
+        ];
+        for (name, mission, raw_tasks) in cases {
+            let mut st = state_with(Task::default());
+            st.mission = mission.to_string();
+            st.tasks = raw_tasks
+                .iter()
+                .enumerate()
+                .map(|(i, (title, desc))| Task {
+                    id: format!("T{}", i + 1),
+                    title: (*title).to_string(),
+                    description: (*desc).to_string(),
+                    ..Default::default()
+                })
+                .collect();
+            let cov = mission_coverage(&st);
+            assert!(!cov.is_empty(), "{name}：应能切出要求片段");
+            let missing: Vec<&MissionCoverage> = cov.iter().filter(|c| !c.covered()).collect();
+            assert!(
+                missing.is_empty(),
+                "{name}：已达成 goal 被误判空转：{:?}",
+                missing
+                    .iter()
+                    .map(|c| c.segment.clone())
+                    .collect::<Vec<_>>()
+            );
+            let line = mission_coverage_line(&st);
+            assert!(line.contains("全部有任务承接"), "{name}：{line}");
+        }
+    }
+
+    /// 覆盖率空转识别要敏感：真实存在「任务做了但目标要求没落地」时，必须点名。
+    #[test]
+    fn mission_coverage_points_at_real_gap() {
+        let mut st = state_with(Task::default());
+        st.mission =
+            "把官网首屏改成一屏一件事，并补一版会动的数据可视化；同时给 README 增加安装截图。"
+                .into();
+        st.tasks = vec![Task {
+            id: "T1".into(),
+            title: "首屏只说一件事：单一主张与压倒性层级".into(),
+            description: "首屏改成一屏一句话说清这是什么/给谁/解决什么".into(),
+            ..Default::default()
+        }];
+        let cov = mission_coverage(&st);
+        let missing: Vec<&MissionCoverage> = cov.iter().filter(|c| !c.covered()).collect();
+        assert!(!missing.is_empty(), "应点名未承接的要求：{cov:?}");
+        let segs: Vec<&str> = missing.iter().map(|c| c.segment.as_str()).collect();
+        assert!(
+            segs.iter().any(|s| s.contains("数据可视化")),
+            "缺数据可视化那条应被点名：{segs:?}"
+        );
+    }
+
+    /// 读 goal.log（含轮转分片）并解析成 JSON 对象列表。
+    fn goal_log_entries(path: &Path) -> Vec<serde_json::Value> {
+        let mut out = Vec::new();
+        for line in crate::events::read_all_lines(path) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                out.push(v);
+            }
+        }
+        out
+    }
+
+    fn log_str<'a>(v: &'a serde_json::Value, k: &str) -> &'a str {
+        v.get(k).and_then(|x| x.as_str()).unwrap_or("")
+    }
+
+    #[test]
+    fn goal_log_cmd_events_cover_subcommands_and_sanitize_argv() {
+        let root = std::env::temp_dir().join(format!("vg-goallog-cmd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::write(proj.join("src/a.txt"), "line1\nline2\nline3\n").unwrap();
+        let _lg = crate::goallog::with_log_path_for_tests(root.join("goal.log"));
+        let _cfg = crate::goallog::with_log_config_for_tests(crate::config::Logging {
+            goal_log_mb: 0,
+            max_total_mb: 0,
+            ..Default::default()
+        });
+        let _sid = apply_session_override(Some("s1".into()));
+        let _tmx = apply_tmux_override(Some(String::new()));
+        let sv = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let mission = "补齐 vibe goal 操作日志测试覆盖";
+        let criteria = "goal.log 的 cmd 事件含 outcome 与 duration_ms 字段，单测覆盖 3 个口径;;history 事件按顺序记录 plan-created 与 task-added 及 started，cargo test 输出 passed";
+        let steps: Vec<(Vec<&str>, bool)> = vec![
+            (vec!["plan", mission], true),
+            (
+                vec![
+                    "task-add",
+                    "--title",
+                    "补齐 vibe goal 操作日志测试覆盖",
+                    "--desc",
+                    "补齐 vibe goal 操作日志测试覆盖",
+                    "--criteria",
+                    criteria,
+                    "--validate",
+                    "true",
+                    "--methodology",
+                    "light",
+                    "--kind",
+                    "docs",
+                    "--risk",
+                    "low",
+                    "--rounds",
+                    "2",
+                ],
+                true,
+            ),
+            (vec!["start", "--turns", "3"], true),
+            (
+                vec![
+                    "evidence",
+                    "--criterion",
+                    "1",
+                    "src/a.txt:1 验证 goal.log 的 cmd 事件含 outcome 与 duration_ms 与 session_id 字段，cargo test 输出 passed 3 条",
+                    "--criterion",
+                    "2",
+                    "src/a.txt:2 验证 history 事件按顺序记录 plan-created 与 task-added 及 started，exit 0",
+                ],
+                true,
+            ),
+            (vec!["phase", "list"], true),
+            (
+                vec![
+                    "extend",
+                    "--turns",
+                    "6",
+                    "--token",
+                    "abc123",
+                    "--api-key=sk-xyz",
+                    "--password",
+                    "hunter2",
+                ],
+                true,
+            ),
+            (vec!["logs", "--help"], true),
+            (vec!["bogus"], false),
+            (vec!["achieve"], false),
+            (vec!["rotate"], false),
+            (vec!["finish"], true),
+        ];
+        let mut expect_cmds: Vec<&str> = Vec::new();
+        for (args, should_ok) in &steps {
+            expect_cmds.push(args[0]);
+            let res = run(&proj, &sv(args));
+            match res {
+                Ok(_) => assert!(*should_ok, "步骤 {args:?} 预期失败却成功"),
+                Err(e) => {
+                    assert!(!*should_ok, "步骤 {args:?} 预期成功却失败：{e}");
+                    assert!(!e.is_empty());
+                }
+            }
+            if args[0] == "start" {
+                // 单测进程里 VIBE_ANCHOR_SESSION 可能指向真实的 tmux 会话；这里显式钉一个不存在的绑定，
+                // 让后面的 rotate 在只读的 pane 查找阶段就失败，不会走到 rebuild。
+                let mut st = load_state_for(&proj, "s1").unwrap();
+                st.bound_tmux_session = "va-free-gtest".into();
+                save_state_for(&proj, "s1", &st).unwrap();
+            }
+        }
+        let entries = goal_log_entries(&root.join("goal.log"));
+        let st = load_state_for(&proj, "s1").unwrap();
+        let cmds: Vec<&str> = entries
+            .iter()
+            .filter(|v| log_str(v, "event") == "cmd")
+            .map(|v| log_str(v, "cmd"))
+            .collect();
+        assert_eq!(cmds, expect_cmds, "cmd 事件应覆盖全部子命令调用：{cmds:?}");
+        let cmd_rows: Vec<&serde_json::Value> = entries
+            .iter()
+            .filter(|v| log_str(v, "event") == "cmd")
+            .collect();
+        for (row, (args, should_ok)) in cmd_rows.iter().zip(&steps) {
+            let sub = args[0];
+            let outcome = log_str(row, "outcome");
+            if sub == "finish" {
+                assert!(
+                    outcome == "ok" || outcome == "err",
+                    "finish 的 outcome 应是 ok/err：{row}"
+                );
+            } else {
+                let want = if *should_ok { "ok" } else { "err" };
+                assert_eq!(outcome, want, "{sub} 的 outcome 不对：{row}");
+            }
+            assert!(
+                row.get("duration_ms").and_then(|x| x.as_u64()).is_some(),
+                "{sub} 缺 duration_ms：{row}"
+            );
+            assert!(
+                same_dir(log_str(row, "dir"), &proj.to_string_lossy()),
+                "{sub} 的 dir 应是项目目录：{row}"
+            );
+            assert_eq!(
+                log_str(row, "goal_id"),
+                st.goal_id,
+                "{sub} 缺 goal_id：{row}"
+            );
+            assert_eq!(
+                log_str(row, "session_id"),
+                "s1",
+                "{sub} 缺 session_id：{row}"
+            );
+            if outcome == "ok" {
+                assert_eq!(
+                    row.get("exit_code").and_then(|x| x.as_i64()),
+                    Some(0),
+                    "{sub}: {row}"
+                );
+                assert!(row.get("error").is_none(), "{sub} 成功不应带 error：{row}");
+            } else {
+                assert!(
+                    !log_str(row, "error").is_empty(),
+                    "{sub} 失败应记录 error：{row}"
+                );
+                assert!(
+                    row.get("exit_code").is_none(),
+                    "{sub} 失败不应带 exit_code：{row}"
+                );
+            }
+        }
+        // 敏感参数脱敏（argv 里不含明文）
+        let extend_row = cmd_rows
+            .iter()
+            .find(|r| log_str(r, "cmd") == "extend")
+            .unwrap();
+        assert_eq!(
+            log_str(extend_row, "argv_sanitized"),
+            "extend --turns 6 --token *** --api-key=*** --password ***"
+        );
+        let all_text = crate::events::read_all_lines(&root.join("goal.log")).join("\n");
+        for secret in ["abc123", "sk-xyz", "hunter2"] {
+            assert!(
+                !all_text.contains(secret),
+                "明文敏感值 {secret} 不应写入日志"
+            );
+        }
+        // validate 事件：achieve/finish 里的 validate 命令 `true`
+        let vals: Vec<&serde_json::Value> = entries
+            .iter()
+            .filter(|v| log_str(v, "event") == "validate")
+            .collect();
+        assert!(!vals.is_empty(), "应有 validate 事件");
+        for v in &vals {
+            assert_eq!(log_str(v, "cmd"), "true", "validate cmd 字段：{v}");
+            assert!(
+                matches!(log_str(v, "outcome"), "passed" | "failed" | "timeout"),
+                "validate outcome 字段：{v}"
+            );
+            assert!(v.get("duration_ms").and_then(|x| x.as_u64()).is_some());
+            assert!(same_dir(log_str(v, "dir"), &proj.to_string_lossy()), "{v}");
+        }
+        // history 事件顺序与字段
+        let hist: Vec<&serde_json::Value> = entries
+            .iter()
+            .filter(|v| log_str(v, "event") == "history")
+            .collect();
+        let hevs: Vec<&str> = hist.iter().map(|v| log_str(v, "history_event")).collect();
+        let prefix = [
+            "plan-created",
+            "task-added",
+            "auto-approved",
+            "started",
+            "evidence",
+            "evidence",
+        ];
+        assert!(hevs.len() >= prefix.len(), "history 事件太少：{hevs:?}");
+        assert_eq!(&hevs[..prefix.len()], &prefix, "history 顺序：{hevs:?}");
+        for v in &hist {
+            assert_eq!(log_str(v, "goal_id"), st.goal_id, "history 缺 goal_id：{v}");
+            assert_eq!(log_str(v, "session_id"), "s1", "history 缺 session_id：{v}");
+            assert!(
+                same_dir(log_str(v, "dir"), &proj.to_string_lossy()),
+                "history 缺 dir：{v}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn goal_log_validate_events_record_passed_failed_timeout() {
+        let root = std::env::temp_dir().join(format!("vg-goallog-val-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let d = root.join("d");
+        std::fs::create_dir_all(&d).unwrap();
+        let _lg = crate::goallog::with_log_path_for_tests(root.join("goal.log"));
+        let _cfg = crate::goallog::with_log_config_for_tests(crate::config::Logging {
+            goal_log_mb: 0,
+            max_total_mb: 0,
+            ..Default::default()
+        });
+        let ok = run_validate_with_timeout(&d, "echo 42 passed", 5);
+        assert!(ok.is_ok(), "echo 应成功：{ok:?}");
+        let ok_s = ok.unwrap();
+        assert!(
+            ok_s.contains("42 passed") && ok_s.contains("exit 0"),
+            "{ok_s}"
+        );
+        let bad = run_validate_with_timeout(&d, "echo boom-line >&2; exit 3", 5);
+        assert!(bad.is_err(), "exit 3 应失败：{bad:?}");
+        let bad_s = bad.unwrap_err();
+        assert!(bad_s.contains("boom-line"), "{bad_s}");
+        assert!(bad_s.contains("退出码"), "{bad_s}");
+        let slow = run_validate_with_timeout(&d, "sleep 30", 1);
+        assert!(slow.is_err(), "sleep 30 超时应失败：{slow:?}");
+        let slow_s = slow.unwrap_err();
+        assert!(slow_s.contains("超时（1s）已终止"), "{slow_s}");
+        let entries = goal_log_entries(&root.join("goal.log"));
+        let vals: Vec<&serde_json::Value> = entries
+            .iter()
+            .filter(|v| log_str(v, "event") == "validate")
+            .collect();
+        assert_eq!(vals.len(), 3, "三次 validate 应各写一条事件：{vals:?}");
+        let outcomes: Vec<&str> = vals.iter().map(|v| log_str(v, "outcome")).collect();
+        assert_eq!(outcomes, vec!["passed", "failed", "timeout"]);
+        let cmds: Vec<&str> = vals.iter().map(|v| log_str(v, "cmd")).collect();
+        assert_eq!(
+            cmds,
+            vec!["echo 42 passed", "echo boom-line >&2; exit 3", "sleep 30"]
+        );
+        for (v, frag) in vals
+            .iter()
+            .zip(["42 passed", "boom-line", "超时（1s）已终止"])
+        {
+            assert!(
+                v.get("duration_ms").and_then(|x| x.as_u64()).is_some(),
+                "{v}"
+            );
+            assert!(same_dir(log_str(v, "dir"), &d.to_string_lossy()), "{v}");
+            assert!(
+                log_str(v, "summary").contains(frag),
+                "summary 应含 {frag}：{v}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn goal_log_hook_decisions_turn_achieved_budget_paused() {
+        let root = std::env::temp_dir().join(format!("vg-goallog-hook-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let _tmx = apply_tmux_override(Some(String::new()));
+        let base_task = || Task {
+            id: "T1".into(),
+            title: "t".into(),
+            status: "active".into(),
+            ..Default::default()
+        };
+        // 每个 case 独立子目录、独立 goal.log，互不干扰
+        let cases: Vec<(&str, GoalState, &str, &str)> = {
+            let mut st_turn = state_with(base_task());
+            st_turn.goal_id = "g-hook-turn".into();
+            st_turn.session_id = "s1".into();
+            st_turn.budget.turns_max = 5;
+            let mut st_ach = state_with(base_task());
+            st_ach.goal_id = "g-hook-ach".into();
+            st_ach.session_id = "s1".into();
+            let mut st_budget = state_with(base_task());
+            st_budget.goal_id = "g-hook-budget".into();
+            st_budget.session_id = "s1".into();
+            st_budget.budget.turns_max = 3;
+            st_budget.budget.turns_used = 3;
+            let mut st_paused = state_with(base_task());
+            st_paused.goal_id = "g-hook-paused".into();
+            st_paused.session_id = "s1".into();
+            st_paused.consecutive_blocks = 29;
+            st_paused.last_progress_at = 1;
+            vec![
+                ("turn", st_turn, "decision=turn", ""),
+                (
+                    "achieved",
+                    st_ach,
+                    "decision=achieved",
+                    "<task-status>achieved</task-status>",
+                ),
+                ("budget-limited", st_budget, "decision=budget-limited", ""),
+                ("auto-paused", st_paused, "decision=auto-paused", ""),
+            ]
+        };
+        for (name, mut st, _, msg) in cases {
+            let sub = root.join(name);
+            std::fs::create_dir_all(&sub).unwrap();
+            st.tasks[0].phases.clear();
+            save_state_for(&sub, "s1", &st).unwrap();
+            let _lg = crate::goallog::with_log_path_for_tests(sub.join("goal.log"));
+            let _cfg = crate::goallog::with_log_config_for_tests(crate::config::Logging {
+                goal_log_mb: 0,
+                max_total_mb: 0,
+                ..Default::default()
+            });
+            let _sid = apply_session_override(Some("s1".into()));
+            let input = HookInput {
+                session_id: "s1".into(),
+                transcript_path: String::new(),
+                cwd: sub.to_string_lossy().to_string(),
+                stop_hook_active: false,
+                last_assistant_message: msg.into(),
+            };
+            let code = cmd_hook_with_input_env(&input, "").unwrap();
+            assert_eq!(code, 0, "{name} hook 应返回 0");
+            let after = load_state_for(&sub, "s1").unwrap();
+            match name {
+                "turn" => {
+                    assert_eq!(after.lifecycle, L_PURSUING, "turn 应保持 pursuing");
+                    assert_eq!(after.budget.turns_used, 1, "turn 应 +1");
+                    assert!(
+                        after.history.iter().any(|h| h.event == "turn")
+                            || after.budget.turns_used == 1,
+                        "turn 应记一次往返"
+                    );
+                }
+                "achieved" => {
+                    assert_eq!(after.lifecycle, L_ACHIEVED, "应进入 achieved");
+                    assert_eq!(
+                        after.ended_reason.as_deref(),
+                        Some("all tasks achieved"),
+                        "achieved 原因"
+                    );
+                    let hevs: Vec<&str> = after.history.iter().map(|h| h.event.as_str()).collect();
+                    assert!(hevs.contains(&"task-achieved(tag)"), "{hevs:?}");
+                    assert!(hevs.contains(&"achieved"), "{hevs:?}");
+                }
+                "budget-limited" => {
+                    assert_eq!(after.lifecycle, L_BUDGET, "应进入 budget-limited");
+                    assert!(
+                        after
+                            .ended_reason
+                            .as_deref()
+                            .unwrap_or("")
+                            .contains("budget exhausted: turns"),
+                        "{:?}",
+                        after.ended_reason
+                    );
+                    let h = after
+                        .history
+                        .iter()
+                        .find(|h| h.event == "budget-limited")
+                        .expect("应有 budget-limited history");
+                    assert_eq!(h.note, "turns");
+                }
+                "auto-paused" => {
+                    assert_eq!(after.lifecycle, L_PAUSED, "应进入 paused");
+                    assert!(after.budget.paused_at > 0, "应记录 paused_at");
+                    assert_eq!(after.consecutive_blocks, 30, "连续 block 数应累加到 30");
+                    let h = after
+                        .history
+                        .iter()
+                        .find(|h| h.event == "auto-paused")
+                        .expect("应有 auto-paused history");
+                    assert!(h.note.contains("连续 30 轮无进展"), "{}", h.note);
+                }
+                _ => unreachable!(),
+            }
+            let entries = goal_log_entries(&sub.join("goal.log"));
+            let hooks: Vec<&serde_json::Value> = entries
+                .iter()
+                .filter(|v| log_str(v, "event") == "hook")
+                .collect();
+            assert_eq!(
+                hooks.len(),
+                1,
+                "{name} 应恰好写一条 hook 决策事件：{entries:?}"
+            );
+            let v = hooks[0];
+            let want_decision = match name {
+                "turn" => "turn",
+                "achieved" => "achieved",
+                "budget-limited" => "budget-limited",
+                "auto-paused" => "auto-paused",
+                _ => unreachable!(),
+            };
+            assert_eq!(log_str(v, "decision"), want_decision, "{name}: {v}");
+            assert_eq!(log_str(v, "goal_id"), st.goal_id, "{name}: {v}");
+            assert_eq!(log_str(v, "session_id"), "s1", "{name}: {v}");
+            if name == "achieved" {
+                // 全部任务达成后 cursor 清空
+                assert_eq!(log_str(v, "cursor"), "", "{name}: {v}");
+            } else {
+                assert_eq!(log_str(v, "cursor"), "T1", "{name}: {v}");
+            }
+            assert!(
+                same_dir(log_str(v, "dir"), &sub.to_string_lossy()),
+                "{name}: {v}"
+            );
+            let detail = log_str(v, "detail");
+            match name {
+                "turn" => {
+                    assert!(detail.contains("turn 1/5"), "{detail}");
+                    assert_eq!(v.get("turns_used").and_then(|x| x.as_u64()), Some(1));
+                    assert_eq!(v.get("turns_max").and_then(|x| x.as_u64()), Some(5));
+                }
+                "achieved" => assert!(detail.contains("全部任务已验收完成"), "{detail}"),
+                "budget-limited" => {
+                    assert_eq!(log_str(v, "axis"), "turns", "{v}");
+                    assert!(detail.contains("budget-limited：turns"), "{detail}");
+                }
+                "auto-paused" => {
+                    assert!(detail.contains("连续 30 轮无进展"), "{detail}");
+                    assert_eq!(
+                        v.get("consecutive_blocks").and_then(|x| x.as_u64()),
+                        Some(30)
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn goal_log_archive_event_and_prune_keep_and_size() {
+        let root = std::env::temp_dir().join(format!("vg-goallog-arch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let _lg = crate::goallog::with_log_path_for_tests(root.join("goal.log"));
+        let _cfg = crate::goallog::with_log_config_for_tests(crate::config::Logging {
+            goal_log_mb: 0,
+            max_total_mb: 0,
+            ..Default::default()
+        });
+        let _tmx = apply_tmux_override(Some(String::new()));
+        let src = root.join("transcript.jsonl");
+        std::fs::write(&src, "{\"type\":\"assistant\"}\n".repeat(20)).unwrap();
+        let mut st = state_with(task_with_criteria(1, 1));
+        st.goal_id = "g-arch".into();
+        st.session_id = "s1".into();
+        st.transcript_path = src.to_string_lossy().to_string();
+        save_state_for(&proj, "s1", &st).unwrap();
+        let dst = archive_transcript_for(&proj, "s1", &st, 1_700_000_000).expect("应归档成功");
+        assert!(dst.is_file(), "归档文件应存在：{}", dst.display());
+        assert_eq!(
+            std::fs::read(&dst).unwrap(),
+            std::fs::read(&src).unwrap(),
+            "归档内容应等于 transcript"
+        );
+        assert_eq!(
+            dst.parent(),
+            Some(goal_dir_for(&proj, "s1").join("archive").as_path()),
+            "归档应落在会话 archive 目录"
+        );
+        assert!(
+            dst.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .starts_with("1700000000-"),
+            "归档文件名应以时间戳开头：{}",
+            dst.display()
+        );
+        // 日志里的 keep/max_bytes 来自 Config::load()（不读线程覆盖），按同一来源算期望值
+        let expect = crate::config::Config::load()
+            .map(|c| c.logging)
+            .unwrap_or_default();
+        let entries = goal_log_entries(&root.join("goal.log"));
+        let arch: Vec<&serde_json::Value> = entries
+            .iter()
+            .filter(|v| log_str(v, "event") == "archive")
+            .collect();
+        assert_eq!(arch.len(), 1, "应有一条 archive 事件：{arch:?}");
+        let v = arch[0];
+        assert_eq!(log_str(v, "dir"), proj.to_string_lossy(), "{v}");
+        assert_eq!(log_str(v, "goal_id"), "g-arch", "{v}");
+        assert_eq!(log_str(v, "session_id"), "s1", "{v}");
+        assert_eq!(log_str(v, "archived"), dst.to_string_lossy(), "{v}");
+        assert_eq!(
+            v.get("archive_bytes").and_then(|x| x.as_u64()),
+            Some(std::fs::metadata(&src).unwrap().len()),
+            "{v}"
+        );
+        assert_eq!(
+            v.get("keep").and_then(|x| x.as_u64()),
+            Some(expect.archive_keep as u64),
+            "{v}"
+        );
+        assert_eq!(
+            v.get("max_bytes").and_then(|x| x.as_u64()),
+            Some(expect.archive_max_bytes()),
+            "{v}"
+        );
+        assert_eq!(v.get("removed").and_then(|x| x.as_u64()), Some(0), "{v}");
+        assert_eq!(
+            v.get("removed_bytes").and_then(|x| x.as_u64()),
+            Some(0),
+            "{v}"
+        );
+        assert!(log_str(v, "detail").contains("归档 transcript"), "{v}");
+
+        // 直接测 prune_archive_dir：份数触发 / 大小触发 / 始终保留最新 1 份
+        let set_mtime = |p: &Path, secs: u64| {
+            let f = std::fs::File::options().write(true).open(p).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+                .unwrap();
+        };
+        let make_dir = |name: &str, sizes: &[(u64, usize)]| -> PathBuf {
+            let ad = root.join(name);
+            std::fs::create_dir_all(&ad).unwrap();
+            for (secs, bytes) in sizes {
+                let p = ad.join(format!("a-{secs}.bin"));
+                std::fs::write(&p, vec![b'x'; *bytes]).unwrap();
+                set_mtime(&p, *secs);
+            }
+            ad
+        };
+        // 份数上限：5 份 × 10B，keep=2 → 删最旧 3 份，最旧的是 mtime 最小的
+        let ad = make_dir("by-count", &[(1, 10), (2, 10), (3, 10), (4, 10), (5, 10)]);
+        let lg = crate::config::Logging {
+            archive_keep: 2,
+            archive_max_mb: 0,
+            ..Default::default()
+        };
+        let s = prune_archive_dir(&ad, &lg);
+        assert_eq!(s.files_removed, 3, "{s:?}");
+        assert_eq!(s.bytes_removed, 30, "{s:?}");
+        assert_eq!(s.files_kept, 2, "{s:?}");
+        assert_eq!(s.bytes_kept, 20, "{s:?}");
+        assert!(
+            !ad.join("a-1.bin").exists() && !ad.join("a-3.bin").exists(),
+            "最旧的 3 份应被删"
+        );
+        assert!(
+            ad.join("a-4.bin").exists() && ad.join("a-5.bin").exists(),
+            "最新的 2 份应保留"
+        );
+        // 大小上限：5 份 × 300KiB，keep=0（不按份数）max=1MiB → 删最旧 2 份到 ≤1MiB
+        let kib300 = 300 * 1024;
+        let ad = make_dir(
+            "by-size",
+            &[
+                (1, kib300),
+                (2, kib300),
+                (3, kib300),
+                (4, kib300),
+                (5, kib300),
+            ],
+        );
+        let lg = crate::config::Logging {
+            archive_keep: 0,
+            archive_max_mb: 1,
+            ..Default::default()
+        };
+        let s = prune_archive_dir(&ad, &lg);
+        assert_eq!(s.files_removed, 2, "{s:?}");
+        assert_eq!(s.bytes_removed, (2 * kib300) as u64, "{s:?}");
+        assert_eq!(s.files_kept, 3, "{s:?}");
+        assert_eq!(s.bytes_kept, (3 * kib300) as u64, "{s:?}");
+        assert!(ad.join("a-3.bin").exists() && ad.join("a-5.bin").exists());
+        assert!(!ad.join("a-1.bin").exists() && !ad.join("a-2.bin").exists());
+        // 始终保留最新 1 份：2 份 × 700KiB > 1MiB，但只删到剩 1 份
+        let kib700 = 700 * 1024;
+        let ad = make_dir("keep-one", &[(1, kib700), (2, kib700)]);
+        let lg = crate::config::Logging {
+            archive_keep: 0,
+            archive_max_mb: 1,
+            ..Default::default()
+        };
+        let s = prune_archive_dir(&ad, &lg);
+        assert_eq!(s.files_removed, 1, "{s:?}");
+        assert_eq!(s.files_kept, 1, "{s:?}");
+        assert_eq!(s.bytes_kept, kib700 as u64, "{s:?}");
+        assert!(ad.join("a-2.bin").exists(), "最新一份必须保留");
+        // 单份就超上限：也不能删（至少留最新 1 份）
+        let ad = make_dir("single-over", &[(1, 1_200_000)]);
+        let s = prune_archive_dir(&ad, &lg);
+        assert_eq!(s.files_removed, 0, "{s:?}");
+        assert_eq!(s.files_kept, 1, "{s:?}");
+        assert!(ad.join("a-1.bin").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn goal_log_subprocess_plan_task_add_start_writes_cmd_and_history() {
+        let root = std::env::temp_dir().join(format!("vg-goallog-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        let gstate = root.join("gstate");
+        let st_dir = root.join("state");
+        let cfgdir = root.join("cfg");
+        for d in [&proj, &gstate, &st_dir, &cfgdir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let cfg = cfgdir.join("config.toml");
+        std::fs::write(&cfg, "[logging]\n").unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let tb = cli_binary_near(&exe).expect("应能找到 target/<profile>/vibe-goal");
+        let mission = "补齐 vibe goal 操作日志的端到端测试覆盖";
+        let criteria = "goal.log 的 cmd 事件含 outcome 与 duration_ms 字段，单测覆盖 3 个口径;;history 事件按顺序记录 plan-created 与 task-added 及 started，cargo test 输出 passed";
+        let run_cli = |args: &[&str]| {
+            let out = std::process::Command::new(&tb)
+                .args(args)
+                .current_dir(&proj)
+                .env("VIBE_GOAL_STATE_DIR", &gstate)
+                .env("VIBE_ANCHOR_STATE_DIR", &st_dir)
+                .env("VIBE_ANCHOR_CONFIG", &cfg)
+                .env("CLAUDE_CODE_SESSION_ID", "e2e-s1")
+                .env_remove("VIBE_ANCHOR_SESSION")
+                .env_remove("VIBE_ANCHOR_DIR")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "子进程 {args:?} 失败：\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_cli(&["plan", mission]);
+        run_cli(&[
+            "task-add",
+            "--title",
+            "补齐 vibe goal 操作日志的端到端测试覆盖",
+            "--desc",
+            "补齐 vibe goal 操作日志的端到端测试覆盖",
+            "--criteria",
+            criteria,
+            "--validate",
+            "true",
+            "--methodology",
+            "light",
+            "--kind",
+            "docs",
+            "--risk",
+            "low",
+        ]);
+        run_cli(&["start", "--turns", "3"]);
+
+        let log_path = gstate.join("goal.log");
+        assert!(
+            log_path.is_file(),
+            "goal.log 应写到 VIBE_GOAL_STATE_DIR：{}",
+            log_path.display()
+        );
+        let entries = goal_log_entries(&log_path);
+        let cmd_rows: Vec<&serde_json::Value> = entries
+            .iter()
+            .filter(|v| log_str(v, "event") == "cmd")
+            .collect();
+        let cmds: Vec<&str> = cmd_rows.iter().map(|v| log_str(v, "cmd")).collect();
+        assert_eq!(
+            cmds,
+            vec!["plan", "task-add", "start"],
+            "cmd 事件顺序：{cmds:?}"
+        );
+        let st = load_state_for(&proj, "e2e-s1").unwrap();
+        for (row, sub) in cmd_rows.iter().zip(["plan", "task-add", "start"]) {
+            assert_eq!(log_str(row, "cmd"), sub);
+            assert_eq!(log_str(row, "outcome"), "ok", "{sub}: {row}");
+            assert_eq!(
+                row.get("exit_code").and_then(|x| x.as_i64()),
+                Some(0),
+                "{sub}: {row}"
+            );
+            assert!(
+                row.get("duration_ms").and_then(|x| x.as_u64()).is_some(),
+                "{sub}: {row}"
+            );
+            assert!(
+                same_dir(log_str(row, "dir"), &proj.to_string_lossy()),
+                "{sub}: {row}"
+            );
+            assert_eq!(log_str(row, "goal_id"), st.goal_id, "{sub}: {row}");
+            assert_eq!(log_str(row, "session_id"), "e2e-s1", "{sub}: {row}");
+        }
+        let hist: Vec<&serde_json::Value> = entries
+            .iter()
+            .filter(|v| log_str(v, "event") == "history")
+            .collect();
+        let hevs: Vec<&str> = hist.iter().map(|v| log_str(v, "history_event")).collect();
+        assert_eq!(
+            hevs,
+            vec!["plan-created", "task-added", "auto-approved", "started"],
+            "history 事件顺序：{hevs:?}"
+        );
+        for v in &hist {
+            assert_eq!(log_str(v, "goal_id"), st.goal_id, "{v}");
+            assert_eq!(log_str(v, "session_id"), "e2e-s1", "{v}");
+            assert!(same_dir(log_str(v, "dir"), &proj.to_string_lossy()), "{v}");
+        }
+        let started = hist
+            .iter()
+            .find(|v| log_str(v, "history_event") == "started")
+            .unwrap();
+        assert_eq!(log_str(started, "cursor"), "T1", "{started}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn goal_log_watchdog_e2e_records_actions_and_verbose() {
+        let root = std::env::temp_dir().join(format!("vg-goallog-wd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        let bin = root.join("bin");
+        let st_dir = root.join("state");
+        let cfgdir = root.join("cfg");
+        for d in [&proj, &bin, &st_dir, &cfgdir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let dstr = proj.to_string_lossy().to_string();
+        let bin_s = bin.to_string_lossy().to_string();
+        let cfg = cfgdir.join("config.toml");
+        std::fs::write(&cfg, "[logging]\n").unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let tb = cli_binary_near(&exe).expect("应能找到 target/<profile>/vibe-goal");
+        let run_wd = |tag: &str, attached: &str, verbose: bool| -> Vec<serde_json::Value> {
+            let panes = root.join(format!("panes-{tag}.txt"));
+            std::fs::write(
+                &panes,
+                format!(
+                    "va-a-1\tw1\t%1\t{attached}\t1700000000\t1700000000\t0\tnone\t0\tbash\t{d}\t80\t24\t{d}\tcc\tclaude\tauto\t\t1700000000\t1700000000\n",
+                    d = dstr
+                ),
+            )
+            .unwrap();
+            let shim = format!(
+                "#!/bin/sh\ncase \"$*\" in\n *list-panes*) cat \"{p}\"; exit 0;;\n\
+                 *capture-pane*) printf '❯ \\n'; exit 0;;\n\
+                 *display-message*) printf '0\\n'; exit 0;;\nesac\nexit 0\n",
+                p = panes.display()
+            );
+            std::fs::write(bin.join("tmux"), shim).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perm = std::fs::metadata(bin.join("tmux")).unwrap().permissions();
+                perm.set_mode(0o755);
+                std::fs::set_permissions(bin.join("tmux"), perm).unwrap();
+            }
+            let gstate = root.join(format!("gstate-{tag}"));
+            let mut args: Vec<&str> =
+                vec!["watchdog", "--dir", &dstr, "--auto", "--stall-secs", "600"];
+            if verbose {
+                args.push("--verbose");
+            }
+            let out = std::process::Command::new(&tb)
+                .args(&args)
+                .current_dir(&proj)
+                .env("VIBE_ANCHOR_STATE_DIR", &st_dir)
+                .env("VIBE_GOAL_STATE_DIR", &gstate)
+                .env("VIBE_ANCHOR_CONFIG", &cfg)
+                .env(
+                    "PATH",
+                    format!("{bin_s}:{}", std::env::var("PATH").unwrap_or_default()),
+                )
+                .env_remove("CLAUDE_CODE_SESSION_ID")
+                .env_remove("VIBE_ANCHOR_SESSION")
+                .env_remove("VIBE_ANCHOR_DIR")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "watchdog 子进程失败：\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let js: serde_json::Value = serde_json::from_str(&String::from_utf8_lossy(&out.stdout))
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "watchdog 输出不是 JSON：{e}\nstdout={}\nstderr={}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    )
+                });
+            js.as_array()
+                .cloned()
+                .unwrap_or_else(|| panic!("watchdog 输出应为 JSON 数组：{js}"))
+        };
+        // 一个 pursuing 会话 + 一条 registry 记录 + 假 tmux pane（attached_count=0 → idle 可 nudge）
+        let mut st = state_with(task_with_criteria(1, 1));
+        st.goal_id = "g-a".into();
+        st.lifecycle = L_PURSUING.into();
+        st.stop_hook_driver = true;
+        st.bound_tmux_session = "va-a-1".into();
+        st.transcript_path = String::new();
+        st.context_tokens = 0;
+        save_state_for(&proj, "aaaa-1111", &st).unwrap();
+        let reg = crate::store::Registry {
+            sessions: vec![crate::store::SessionRec {
+                session: "va-a-1".into(),
+                dir: dstr.clone(),
+                launcher: "cc".into(),
+                command: "claude".into(),
+                args: vec![],
+                mode: "auto".into(),
+                created_at: 100,
+                last_activity: String::new(),
+                last_attached_at: 0,
+                active_secs: 0,
+                last_sample_at: 0,
+                last_state: String::new(),
+            }],
+        };
+        std::fs::write(
+            st_dir.join("sessions.json"),
+            serde_json::to_string(&reg).unwrap(),
+        )
+        .unwrap();
+
+        // A：attached=0、无 --verbose → nudge；默认 non-ok 动作写入 goal.log 与 watchdog 文本日志
+        let arr_a = run_wd("a", "0", false);
+        assert_eq!(arr_a.len(), 1, "{arr_a:?}");
+        assert_eq!(arr_a[0]["action"], "nudged", "{arr_a:?}");
+        assert!(
+            arr_a[0]["note"]
+                .as_str()
+                .unwrap_or("")
+                .contains("已投递续跑指令"),
+            "{arr_a:?}"
+        );
+        assert_eq!(arr_a[0]["session_id"], "aaaa-1111");
+        assert_eq!(arr_a[0]["session"], "va-a-1");
+        assert_eq!(arr_a[0]["goal"], "g-a");
+        assert_eq!(arr_a[0]["cursor"], "T1");
+        assert_eq!(
+            load_state_for(&proj, "aaaa-1111")
+                .unwrap()
+                .nudge_no_progress_count,
+            1,
+            "nudge 应记一次无进展计数"
+        );
+        let ga = root.join("gstate-a");
+        let entries_a = goal_log_entries(&ga.join("goal.log"));
+        assert!(
+            entries_a.iter().any(|v| log_str(v, "event") == "cmd"
+                && log_str(v, "cmd") == "watchdog"
+                && log_str(v, "outcome") == "ok"),
+            "应有 cmd=watchdog 事件：{entries_a:?}"
+        );
+        let wd_a: Vec<&serde_json::Value> = entries_a
+            .iter()
+            .filter(|v| log_str(v, "event") == "watchdog")
+            .collect();
+        assert_eq!(
+            wd_a.len(),
+            1,
+            "默认应记录 non-ok 的 watchdog 动作：{wd_a:?}"
+        );
+        let v = wd_a[0];
+        assert_eq!(log_str(v, "action"), "nudged", "{v}");
+        assert_eq!(v.get("auto").and_then(|x| x.as_bool()), Some(true), "{v}");
+        assert_eq!(log_str(v, "dir"), dstr, "{v}");
+        assert_eq!(log_str(v, "goal_id"), "g-a", "{v}");
+        assert_eq!(log_str(v, "session_id"), "aaaa-1111", "{v}");
+        assert_eq!(log_str(v, "session"), "va-a-1", "{v}");
+        assert_eq!(log_str(v, "cursor"), "T1", "{v}");
+        assert!(log_str(v, "note").contains("已投递续跑指令"), "{v}");
+        let text_a = std::fs::read_to_string(ga.join("goal-watchdog.log"))
+            .expect("应写入 goal-watchdog.log");
+        assert!(
+            text_a.contains("va-a-1 nudged") && text_a.contains(&dstr),
+            "看门狗文本行：{text_a}"
+        );
+        assert!(!ga.join("goal-watchdog.log.1").exists(), "小量日志不应轮转");
+
+        // B：attached=1（人工接管）+ --verbose → ok 动作也记录（goal.log 与 watchdog 文本日志）
+        let arr_b = run_wd("b", "1", true);
+        assert_eq!(arr_b.len(), 1, "{arr_b:?}");
+        assert_eq!(arr_b[0]["action"], "ok", "{arr_b:?}");
+        assert!(
+            arr_b[0]["note"].as_str().unwrap_or("").contains("人工接管"),
+            "{arr_b:?}"
+        );
+        let gb = root.join("gstate-b");
+        let entries_b = goal_log_entries(&gb.join("goal.log"));
+        let wd_b: Vec<&serde_json::Value> = entries_b
+            .iter()
+            .filter(|v| log_str(v, "event") == "watchdog")
+            .collect();
+        assert_eq!(wd_b.len(), 1, "--verbose 应记录 ok 动作：{wd_b:?}");
+        let v = wd_b[0];
+        assert_eq!(log_str(v, "action"), "ok", "{v}");
+        assert_eq!(log_str(v, "dir"), dstr, "{v}");
+        assert_eq!(log_str(v, "goal_id"), "g-a", "{v}");
+        assert_eq!(log_str(v, "session_id"), "aaaa-1111", "{v}");
+        let text_b = std::fs::read_to_string(gb.join("goal-watchdog.log"))
+            .expect("--verbose 应写 goal-watchdog.log");
+        assert!(
+            text_b.contains("va-a-1 ok") && text_b.contains(&dstr),
+            "看门狗文本行：{text_b}"
+        );
+
+        // C：attached=1、无 --verbose → ok 动作默认不写 watchdog 事件，也不建 watchdog 文本日志
+        let arr_c = run_wd("c", "1", false);
+        assert_eq!(arr_c.len(), 1, "{arr_c:?}");
+        assert_eq!(arr_c[0]["action"], "ok", "{arr_c:?}");
+        let gc = root.join("gstate-c");
+        let entries_c = goal_log_entries(&gc.join("goal.log"));
+        assert!(
+            entries_c
+                .iter()
+                .any(|v| log_str(v, "event") == "cmd" && log_str(v, "cmd") == "watchdog"),
+            "cmd 事件应有：{entries_c:?}"
+        );
+        assert!(
+            !entries_c.iter().any(|v| log_str(v, "event") == "watchdog"),
+            "默认不应记录 ok 动作：{entries_c:?}"
+        );
+        assert!(
+            !gc.join("goal-watchdog.log").exists(),
+            "只有 ok 动作时不应创建 goal-watchdog.log"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 跑一次 `tb logs ...`（隔离的 state/config 环境），返回 (stdout, stderr, 是否成功)。
+    fn run_logs_cli(
+        tb: &std::path::Path,
+        cwd: &std::path::Path,
+        gstate: &std::path::Path,
+        st_dir: &std::path::Path,
+        cfg: &std::path::Path,
+        args: &[&str],
+    ) -> (String, String, bool) {
+        let out = std::process::Command::new(tb)
+            .arg("logs")
+            .args(args)
+            .current_dir(cwd)
+            .env("VIBE_GOAL_STATE_DIR", gstate)
+            .env("VIBE_ANCHOR_STATE_DIR", st_dir)
+            .env("VIBE_ANCHOR_CONFIG", cfg)
+            .env("CLAUDE_CODE_SESSION_ID", "logs-e2e")
+            .env_remove("VIBE_ANCHOR_SESSION")
+            .env_remove("VIBE_ANCHOR_DIR")
+            .output()
+            .unwrap();
+        (
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+            out.status.success(),
+        )
+    }
+
+    /// 写一份 `goal.log`（分片 `.1` + 主文件）：覆盖 6 种事件类型与另一个项目的干扰行，外加坏行。
+    fn write_logs_fixture(gstate: &std::path::Path, pa: &str, pb: &str) {
+        std::fs::create_dir_all(gstate).unwrap();
+        let line = |v: serde_json::Value| serde_json::to_string(&v).unwrap();
+        let l1 = line(serde_json::json!({
+            "ts": 1700000001, "time": "2023-11-14 22:13:21", "role": "claude",
+            "event": "cmd", "cmd": "plan", "outcome": "ok", "duration_ms": 12,
+            "dir": pa, "goal_id": "g-1", "session_id": "s1",
+            "argv_sanitized": "plan mission", "exit_code": 0
+        }));
+        let l2 = line(serde_json::json!({
+            "ts": 1700000002, "time": "2023-11-14 22:13:22", "role": "claude",
+            "event": "history", "history_event": "plan-created", "detail": "m",
+            "dir": pa, "goal_id": "g-1", "session_id": "s1", "cursor": "T1"
+        }));
+        let l3 = line(serde_json::json!({
+            "ts": 1700000003, "time": "2023-11-14 22:13:23", "role": "claude",
+            "event": "validate", "outcome": "passed", "duration_ms": 42,
+            "cmd": "cargo test", "detail": "42 passed", "dir": pa, "goal_id": "g-1"
+        }));
+        let l4 = line(serde_json::json!({
+            "ts": 1700000004, "time": "2023-11-14 22:13:24", "role": "claude",
+            "event": "hook", "decision": "turn", "detail": "turn 1/3",
+            "dir": pa, "goal_id": "g-1", "cursor": "T1",
+            "turns_used": 1, "turns_max": 3
+        }));
+        let l5 = line(serde_json::json!({
+            "ts": 1700000005, "time": "2023-11-14 22:13:25", "role": "claude",
+            "event": "watchdog", "action": "nudged", "session": "va-a-1",
+            "detail": "已投递续跑指令", "dir": pa, "goal_id": "g-1", "cursor": "T1"
+        }));
+        let l6 = line(serde_json::json!({
+            "ts": 1700000006, "time": "2023-11-14 22:13:26", "role": "claude",
+            "event": "archive", "detail": "归档 transcript",
+            "dir": pa, "goal_id": "g-1", "session_id": "s2"
+        }));
+        // 项目 B 的干扰行（session s9、cmd rotate）
+        let lb1 = line(serde_json::json!({
+            "ts": 1700000007, "time": "2023-11-14 22:13:27", "role": "claude",
+            "event": "cmd", "cmd": "rotate", "outcome": "ok", "duration_ms": 5,
+            "dir": pb, "goal_id": "g-2", "session_id": "s9", "argv_sanitized": "rotate"
+        }));
+        let lb2 = line(serde_json::json!({
+            "ts": 1700000008, "time": "2023-11-14 22:13:28", "role": "claude",
+            "event": "cmd", "cmd": "rotate", "outcome": "err", "duration_ms": 7,
+            "dir": pb, "goal_id": "g-2", "session_id": "s9",
+            "error": "pane 未找到", "argv_sanitized": "rotate"
+        }));
+        let lb3 = line(serde_json::json!({
+            "ts": 1700000009, "time": "2023-11-14 22:13:29", "role": "claude",
+            "event": "archive", "op": "prune", "detail": "prune 清理旧归档 2 份",
+            "dir": pa, "goal_id": "g-1"
+        }));
+        std::fs::write(
+            gstate.join("goal.log.1"),
+            format!("{l1}\n{l2}\n{lb1}\n不是 JSON 的坏行\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            gstate.join("goal.log"),
+            format!("{l3}\n{l4}\n{l5}\n{l6}\n{lb2}\n{lb3}\n"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn logs_e2e_default_merges_shards_formats_events_and_tail() {
+        let root = std::env::temp_dir().join(format!("vg-logs-e2e-def-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj_a = root.join("proj-a");
+        let proj_b = root.join("proj-b");
+        let st_dir = root.join("state");
+        let cfgdir = root.join("cfg");
+        for d in [&proj_a, &proj_b, &st_dir, &cfgdir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        // 给项目 A 放一份 goal state，让 resolve_project_dir 把它当作当前项目
+        std::fs::create_dir_all(proj_a.join(".vibe-anchor/goal/sessions/s1")).unwrap();
+        std::fs::write(
+            proj_a.join(".vibe-anchor/goal/sessions/s1/state.json"),
+            "{}",
+        )
+        .unwrap();
+        let cfg = cfgdir.join("config.toml");
+        std::fs::write(&cfg, "[logging]\n").unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let tb = cli_binary_near(&exe).expect("应能找到 target/<profile>/vibe-goal");
+        let pa = proj_a.to_string_lossy().to_string();
+        let pb = proj_b.to_string_lossy().to_string();
+
+        // 1) 默认：只按当前项目过滤，合并 `.1` 分片 + 主文件（旧→新），各类事件有可读格式
+        let g1 = root.join("gs-def");
+        write_logs_fixture(&g1, &pa, &pb);
+        let (out, err, ok) = run_logs_cli(&tb, &proj_a, &g1, &st_dir, &cfg, &["--tail", "0"]);
+        assert!(ok, "logs 失败：{err}");
+        let lines: Vec<&str> = out.lines().collect();
+        assert!(
+            lines[0].starts_with(&format!(
+                "vibe-goal 日志（项目 {}；显示最近 7 条，共匹配 7 条；源：{}）",
+                proj_a.display(),
+                g1.join("goal.log").display()
+            )),
+            "表头：{out}"
+        );
+        assert_eq!(lines.len(), 8, "表头 + 7 条本项目记录：{out}");
+        assert_eq!(
+            lines[1],
+            "2023-11-14 22:13:21 [cmd claude] plan ok 12ms goal=g-1 session=s1 argv=[plan mission]",
+            "{out}"
+        );
+        assert_eq!(
+            lines[2], "2023-11-14 22:13:22 [history claude] plan-created — m goal=g-1 cursor=T1",
+            "{out}"
+        );
+        assert_eq!(
+            lines[3],
+            "2023-11-14 22:13:23 [validate claude] passed 42ms cmd=[cargo test] — 42 passed",
+            "{out}"
+        );
+        assert_eq!(
+            lines[4],
+            "2023-11-14 22:13:24 [hook claude] decision=turn — turn 1/3 goal=g-1 cursor=T1 turns=1/3",
+            "{out}"
+        );
+        assert_eq!(
+            lines[5],
+            "2023-11-14 22:13:25 [watchdog claude] nudged session=va-a-1 goal=g-1 cursor=T1 — 已投递续跑指令",
+            "{out}"
+        );
+        assert_eq!(
+            lines[6], "2023-11-14 22:13:26 [archive claude] 归档 transcript",
+            "{out}"
+        );
+        assert_eq!(
+            lines[7], "2023-11-14 22:13:29 [archive claude] prune — prune 清理旧归档 2 份",
+            "{out}"
+        );
+        assert!(
+            !out.contains("g-2") && !out.contains("rotate"),
+            "默认不应出现项目 B 的记录：{out}"
+        );
+
+        // 2) `--tail N` 只保留最近 N 条（默认 50 也不截断 7 条）
+        let g2 = root.join("gs-tail");
+        write_logs_fixture(&g2, &pa, &pb);
+        let (out2, _, ok2) = run_logs_cli(&tb, &proj_a, &g2, &st_dir, &cfg, &["--tail", "2"]);
+        assert!(ok2);
+        let l2: Vec<&str> = out2.lines().collect();
+        assert!(
+            l2[0].contains("显示最近 2 条，共匹配 7 条"),
+            "tail 表头：{out2}"
+        );
+        assert_eq!(l2.len(), 3, "{out2}");
+        assert!(l2[1].contains("[archive claude] 归档 transcript"), "{out2}");
+        assert!(l2[2].contains("[archive claude] prune"), "{out2}");
+        let g3 = root.join("gs-def50");
+        write_logs_fixture(&g3, &pa, &pb);
+        let (out3, _, ok3) = run_logs_cli(&tb, &proj_a, &g3, &st_dir, &cfg, &[]);
+        assert!(ok3);
+        assert!(
+            out3.contains("显示最近 7 条，共匹配 7 条"),
+            "默认 tail=50 不截断：{out3}"
+        );
+
+        // 3) 空结果时给出清晰提示
+        let empty_state = root.join("gs-empty");
+        std::fs::create_dir_all(&empty_state).unwrap();
+        let (out_e, _, ok_e) = run_logs_cli(&tb, &proj_a, &empty_state, &st_dir, &cfg, &[]);
+        assert!(ok_e);
+        assert!(
+            out_e.starts_with("（没有匹配的日志："),
+            "空结果提示：{out_e}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn logs_e2e_filters_json_all_and_watchdog() {
+        let root = std::env::temp_dir().join(format!("vg-logs-e2e-flt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj_a = root.join("proj-a");
+        let proj_b = root.join("proj-b");
+        let st_dir = root.join("state");
+        let cfgdir = root.join("cfg");
+        for d in [&proj_a, &proj_b, &st_dir, &cfgdir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::create_dir_all(proj_a.join(".vibe-anchor/goal/sessions/s1")).unwrap();
+        std::fs::write(
+            proj_a.join(".vibe-anchor/goal/sessions/s1/state.json"),
+            "{}",
+        )
+        .unwrap();
+        let cfg = cfgdir.join("config.toml");
+        std::fs::write(&cfg, "[logging]\n").unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let tb = cli_binary_near(&exe).expect("应能找到 target/<profile>/vibe-goal");
+        let pa = proj_a.to_string_lossy().to_string();
+        let pb = proj_b.to_string_lossy().to_string();
+
+        // `--json`：原始 JSON 行（坏行跳过），可与预写行逐行解析比对
+        let g1 = root.join("gs-json");
+        write_logs_fixture(&g1, &pa, &pb);
+        let (out, err, ok) = run_logs_cli(
+            &tb,
+            &proj_a,
+            &g1,
+            &st_dir,
+            &cfg,
+            &["--json", "--tail", "0", "--event", "history,archive"],
+        );
+        assert!(ok, "{err}");
+        let jl: Vec<&str> = out.lines().collect();
+        assert_eq!(jl.len(), 3, "history + 2 archive：{out}");
+        let parsed: Vec<serde_json::Value> = jl
+            .iter()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(parsed[0]["history_event"], "plan-created");
+        assert_eq!(parsed[1]["event"], "archive");
+        assert_eq!(parsed[2]["op"], "prune");
+        assert!(jl.iter().all(|l| l.starts_with('{')), "原始 JSON 行：{out}");
+
+        // `--all`：不按项目过滤 → 含项目 B 的 2 条，共 9 条（坏行跳过）
+        let g2 = root.join("gs-all");
+        write_logs_fixture(&g2, &pa, &pb);
+        let (out2, _, ok2) =
+            run_logs_cli(&tb, &proj_a, &g2, &st_dir, &cfg, &["--all", "--tail", "0"]);
+        assert!(ok2);
+        assert!(
+            out2.starts_with("vibe-goal 日志（全部项目；显示最近 9 条，共匹配 9 条；"),
+            "--all 表头：{out2}"
+        );
+        assert!(out2.contains("rotate ok 5ms goal=g-2 session=s9"), "{out2}");
+        assert!(
+            out2.contains("rotate err 7ms goal=g-2 session=s9 错误：pane 未找到"),
+            "err 事件格式：{out2}"
+        );
+
+        // `--event` 逗号多选
+        let g3 = root.join("gs-ev");
+        write_logs_fixture(&g3, &pa, &pb);
+        let (out3, _, ok3) = run_logs_cli(
+            &tb,
+            &proj_a,
+            &g3,
+            &st_dir,
+            &cfg,
+            &["--tail", "0", "--event", "cmd,validate"],
+        );
+        assert!(ok3);
+        let l3: Vec<&str> = out3.lines().collect();
+        assert_eq!(l3.len(), 3, "cmd(plan)+validate：{out3}");
+        assert!(l3[1].contains("[cmd claude] plan ok"), "{out3}");
+        assert!(l3[2].contains("[validate claude] passed"), "{out3}");
+
+        // `--goal`：默认仍按项目过滤；加 `--all` 才跨项目
+        let g4 = root.join("gs-goal");
+        write_logs_fixture(&g4, &pa, &pb);
+        let (out4, _, ok4) = run_logs_cli(
+            &tb,
+            &proj_a,
+            &g4,
+            &st_dir,
+            &cfg,
+            &["--tail", "0", "--goal", "g-2"],
+        );
+        assert!(ok4);
+        assert!(
+            out4.starts_with("（没有匹配的日志："),
+            "默认按项目过滤时 g-2 不应命中：{out4}"
+        );
+        let g4a = root.join("gs-goal-all");
+        write_logs_fixture(&g4a, &pa, &pb);
+        let (out4a, _, ok4a) = run_logs_cli(
+            &tb,
+            &proj_a,
+            &g4a,
+            &st_dir,
+            &cfg,
+            &["--tail", "0", "--all", "--goal", "g-2"],
+        );
+        assert!(ok4a);
+        let l4a: Vec<&str> = out4a.lines().collect();
+        assert_eq!(l4a.len(), 3, "--all --goal g-2 应命中项目 B 2 条：{out4a}");
+        assert!(l4a[1].contains("rotate ok 5ms goal=g-2"), "{out4a}");
+        assert!(l4a[2].contains("rotate err 7ms goal=g-2"), "{out4a}");
+        let g4b = root.join("gs-goal-g1");
+        write_logs_fixture(&g4b, &pa, &pb);
+        let (out4b, _, ok4b) = run_logs_cli(
+            &tb,
+            &proj_a,
+            &g4b,
+            &st_dir,
+            &cfg,
+            &["--tail", "0", "--goal", "g-1"],
+        );
+        assert!(ok4b);
+        assert!(
+            out4b.contains("显示最近 7 条，共匹配 7 条"),
+            "g-1 本项目 7 条：{out4b}"
+        );
+
+        // `--session`：匹配 session_id 或 tmux 会话名（watchdog 行的 session=va-a-1）
+        let g5 = root.join("gs-sess");
+        write_logs_fixture(&g5, &pa, &pb);
+        let (out5, _, ok5) = run_logs_cli(
+            &tb,
+            &proj_a,
+            &g5,
+            &st_dir,
+            &cfg,
+            &["--tail", "0", "--session", "s2"],
+        );
+        assert!(ok5);
+        assert!(out5.contains("[archive claude] 归档 transcript"), "{out5}");
+        assert_eq!(out5.lines().count(), 2, "仅 s2 的 archive：{out5}");
+        let g6 = root.join("gs-sess-tmux");
+        write_logs_fixture(&g6, &pa, &pb);
+        let (out6, _, ok6) = run_logs_cli(
+            &tb,
+            &proj_a,
+            &g6,
+            &st_dir,
+            &cfg,
+            &["--tail", "0", "--session", "va-a-1"],
+        );
+        assert!(ok6);
+        assert!(
+            out6.contains("[watchdog claude] nudged session=va-a-1"),
+            "{out6}"
+        );
+        assert_eq!(out6.lines().count(), 2, "仅 watchdog 行：{out6}");
+        let g7 = root.join("gs-sess-b");
+        write_logs_fixture(&g7, &pa, &pb);
+        let (out7, _, ok7) = run_logs_cli(
+            &tb,
+            &proj_a,
+            &g7,
+            &st_dir,
+            &cfg,
+            &["--tail", "0", "--all", "--session", "s9"],
+        );
+        assert!(ok7);
+        assert_eq!(
+            out7.lines().count(),
+            3,
+            "--all --session s9 应命中项目 B 2 条：{out7}"
+        );
+        assert!(!out7.contains("plan-created"), "{out7}");
+
+        // `--cmd`：只看 cmd 事件里的指定子命令（不匹配非 cmd 事件里的 cmd 字段）
+        let g8 = root.join("gs-cmd");
+        write_logs_fixture(&g8, &pa, &pb);
+        let (out8, _, ok8) = run_logs_cli(
+            &tb,
+            &proj_a,
+            &g8,
+            &st_dir,
+            &cfg,
+            &["--tail", "0", "--all", "--cmd", "rotate"],
+        );
+        assert!(ok8);
+        let l8: Vec<&str> = out8.lines().collect();
+        assert_eq!(
+            l8.len(),
+            3,
+            "--all --cmd rotate 应命中项目 B 的 2 条：{out8}"
+        );
+        assert!(!out8.contains("validate"), "非 cmd 事件不应命中：{out8}");
+        let g9 = root.join("gs-cmd-plan");
+        write_logs_fixture(&g9, &pa, &pb);
+        let (out9, _, ok9) = run_logs_cli(
+            &tb,
+            &proj_a,
+            &g9,
+            &st_dir,
+            &cfg,
+            &["--tail", "0", "--cmd", "plan"],
+        );
+        assert!(ok9);
+        assert_eq!(out9.lines().count(), 2, "只有 plan cmd：{out9}");
+        assert!(out9.contains("[cmd claude] plan ok 12ms"), "{out9}");
+
+        // `--json` + `--all` + `--tail 1`：只输出最后一条原始 JSON 行
+        let g10 = root.join("gs-json1");
+        write_logs_fixture(&g10, &pa, &pb);
+        let (out10, _, ok10) = run_logs_cli(
+            &tb,
+            &proj_a,
+            &g10,
+            &st_dir,
+            &cfg,
+            &["--all", "--json", "--tail", "1"],
+        );
+        assert!(ok10);
+        let l10: Vec<&str> = out10.lines().collect();
+        assert_eq!(l10.len(), 1, "{out10}");
+        let v10: serde_json::Value = serde_json::from_str(l10[0]).unwrap();
+        assert_eq!(v10["op"], "prune", "{v10}");
+
+        // `--watchdog`：文本日志（含轮转分片），默认按 dir 过滤，`--all` 全量，`--session` 过滤
+        let g11 = root.join("gs-wd");
+        std::fs::create_dir_all(&g11).unwrap();
+        std::fs::write(
+            g11.join("goal-watchdog.log.1"),
+            format!("[2023-11-14 22:13:30] {pa} va-a-1 nudged T1 — 旧分片旧指令\n[2023-11-14 22:13:31] {pb} va-b-1 nudged T2 — 别的项目\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            g11.join("goal-watchdog.log"),
+            format!("[2023-11-14 22:13:32] {pa} va-a-1 ok T1 — 人工接管\n[2023-11-14 22:13:33] {pa} va-a-2 rotated T1 — 已轮转\n"),
+        )
+        .unwrap();
+        let (out11, err11, ok11) = run_logs_cli(
+            &tb,
+            &proj_a,
+            &g11,
+            &st_dir,
+            &cfg,
+            &["--watchdog", "--tail", "0"],
+        );
+        assert!(ok11, "{err11}");
+        let l11: Vec<&str> = out11.lines().collect();
+        assert_eq!(l11.len(), 3, "应含分片与主文件里本项目 3 行：{out11}");
+        assert_eq!(
+            l11[0],
+            format!("[2023-11-14 22:13:30] {pa} va-a-1 nudged T1 — 旧分片旧指令")
+        );
+        assert!(l11[1].contains("va-a-1 ok"), "{out11}");
+        assert!(!out11.contains("别的项目"), "默认按 dir 过滤：{out11}");
+
+        let (out12, _, ok12) = run_logs_cli(
+            &tb,
+            &proj_a,
+            &g11,
+            &st_dir,
+            &cfg,
+            &["--watchdog", "--all", "--tail", "0"],
+        );
+        assert!(ok12);
+        let l12: Vec<&str> = out12.lines().collect();
+        assert_eq!(l12.len(), 4, "--all 含项目 B：{out12}");
+        assert!(out12.contains("别的项目"), "{out12}");
+
+        let (out13, _, ok13) = run_logs_cli(
+            &tb,
+            &proj_a,
+            &g11,
+            &st_dir,
+            &cfg,
+            &["--watchdog", "--session", "va-a-2"],
+        );
+        assert!(ok13);
+        let l13: Vec<&str> = out13.lines().collect();
+        assert_eq!(l13.len(), 1, "--session 过滤：{out13}");
+        assert!(l13[0].contains("rotated"), "{out13}");
+
+        let (out14, _, ok14) = run_logs_cli(
+            &tb,
+            &proj_a,
+            &g11,
+            &st_dir,
+            &cfg,
+            &["--watchdog", "--json", "--tail", "1"],
+        );
+        assert!(ok14);
+        let v14: serde_json::Value = serde_json::from_str(&out14).unwrap();
+        assert_eq!(
+            v14["path"],
+            g11.join("goal-watchdog.log").to_string_lossy().as_ref(),
+            "{v14}"
+        );
+        let files14 = v14["files"].as_array().unwrap();
+        assert_eq!(files14.len(), 2, "应列出分片与主文件：{v14}");
+        assert!(
+            files14[0]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("goal-watchdog.log.1")
+        );
+        assert_eq!(v14["lines"].as_array().unwrap().len(), 1, "{v14}");
+        assert!(v14["lines"][0].as_str().unwrap().contains("va-a-2 rotated"));
+
+        // 无看门狗日志时的空提示
+        let g12 = root.join("gs-wd-empty");
+        std::fs::create_dir_all(&g12).unwrap();
+        let (out15, _, ok15) = run_logs_cli(&tb, &proj_a, &g12, &st_dir, &cfg, &["--watchdog"]);
+        assert!(ok15);
+        assert!(out15.starts_with("（没有匹配的看门狗日志："), "{out15}");
+
+        // 非法参数/缺值给出明确报错且退出码非 0
+        let (_, err_bad, ok_bad) = run_logs_cli(&tb, &proj_a, &g11, &st_dir, &cfg, &["--bogus"]);
+        assert!(!ok_bad, "未知参数应失败");
+        assert!(err_bad.contains("logs 未知参数：--bogus"), "{err_bad}");
+        let (_, err_miss, ok_miss) =
+            run_logs_cli(&tb, &proj_a, &g11, &st_dir, &cfg, &["--tail", "abc"]);
+        assert!(!ok_miss, "--tail 非法值应失败");
+        assert!(err_miss.contains("--tail 需要非负整数：abc"), "{err_miss}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `archive_transcript_with` 归档后按传入的 `[logging]` 清理旧归档：
+    /// 份数触发 / 大小触发 / 始终保留最新一份，并在 archive 事件里记录 keep/max_bytes/removed。
+    #[test]
+    fn archive_transcript_with_prunes_by_keep_and_size_unit() {
+        let root = std::env::temp_dir().join(format!("vg-arch-with-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let _lg = crate::goallog::with_log_path_for_tests(root.join("goal.log"));
+        let _cfg = crate::goallog::with_log_config_for_tests(crate::config::Logging {
+            goal_log_mb: 0,
+            max_total_mb: 0,
+            ..Default::default()
+        });
+        let set_mtime = |p: &Path, secs: u64| {
+            let f = std::fs::File::options().write(true).open(p).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+                .unwrap();
+        };
+        let archive_dir = |sid: &str| {
+            root_goal_dir(&proj)
+                .join("sessions")
+                .join(sid)
+                .join("archive")
+        };
+        let seed = |sid: &str, sizes: &[(u64, usize)]| {
+            let ad = archive_dir(sid);
+            std::fs::create_dir_all(&ad).unwrap();
+            for (secs, bytes) in sizes {
+                let p = ad.join(format!("old-{secs}.bin"));
+                std::fs::write(&p, vec![b'o'; *bytes]).unwrap();
+                set_mtime(&p, *secs);
+            }
+        };
+        let src = root.join("transcript.jsonl");
+        let mk_st = |sid: &str, gid: &str, bytes: usize| {
+            std::fs::write(&src, vec![b't'; bytes]).unwrap();
+            let mut st = state_with(task_with_criteria(1, 1));
+            st.goal_id = gid.into();
+            st.session_id = sid.into();
+            st.transcript_path = src.to_string_lossy().to_string();
+            st
+        };
+        let last_archive_event = |sid: &str| -> serde_json::Value {
+            goal_log_entries(&root.join("goal.log"))
+                .into_iter()
+                .filter(|v| log_str(v, "event") == "archive" && log_str(v, "session_id") == sid)
+                .last()
+                .unwrap_or_else(|| panic!("缺少 {sid} 的 archive 事件"))
+        };
+
+        // 1) 份数触发：预置 4 份旧 10B + 新归档（40B）= 5 份，keep=2 → 删最旧 3 份
+        seed("s1", &[(1, 10), (2, 10), (3, 10), (4, 10)]);
+        let st1 = mk_st("s1", "g-arch2", 40);
+        let lg_cnt = crate::config::Logging {
+            archive_keep: 2,
+            archive_max_mb: 0,
+            ..Default::default()
+        };
+        let dst1 =
+            archive_transcript_with(&proj, "s1", &st1, 1_700_000_000, &lg_cnt).expect("应归档成功");
+        assert!(dst1.is_file(), "{}", dst1.display());
+        assert_eq!(std::fs::read(&dst1).unwrap().len(), 40);
+        let ad1 = archive_dir("s1");
+        assert!(!ad1.join("old-1.bin").exists(), "最旧 old-1 应被删");
+        assert!(!ad1.join("old-2.bin").exists(), "最旧 old-2 应被删");
+        assert!(!ad1.join("old-3.bin").exists(), "最旧 old-3 应被删");
+        assert!(ad1.join("old-4.bin").exists(), "较新 old-4 应保留");
+        let v1 = last_archive_event("s1");
+        assert_eq!(log_str(&v1, "goal_id"), "g-arch2", "{v1}");
+        assert_eq!(log_str(&v1, "archived"), dst1.to_string_lossy(), "{v1}");
+        assert_eq!(
+            v1.get("archive_bytes").and_then(|x| x.as_u64()),
+            Some(40),
+            "{v1}"
+        );
+        assert_eq!(v1.get("keep").and_then(|x| x.as_u64()), Some(2), "{v1}");
+        assert_eq!(
+            v1.get("max_bytes").and_then(|x| x.as_u64()),
+            Some(0),
+            "{v1}"
+        );
+        assert_eq!(v1.get("removed").and_then(|x| x.as_u64()), Some(3), "{v1}");
+        assert_eq!(
+            v1.get("removed_bytes").and_then(|x| x.as_u64()),
+            Some(30),
+            "{v1}"
+        );
+
+        // 2) 大小触发：预置 2 份旧 700KiB + 新归档 700KiB = 2.05MiB > 1MiB，keep=0 → 删最旧 2 份
+        let kib700 = 700 * 1024;
+        seed("s2", &[(1, kib700), (2, kib700)]);
+        let st2 = mk_st("s2", "g-arch3", kib700);
+        let lg_size = crate::config::Logging {
+            archive_keep: 0,
+            archive_max_mb: 1,
+            ..Default::default()
+        };
+        let dst2 = archive_transcript_with(&proj, "s2", &st2, 1_700_000_001, &lg_size)
+            .expect("应归档成功");
+        let ad2 = archive_dir("s2");
+        assert!(!ad2.join("old-1.bin").exists() && !ad2.join("old-2.bin").exists());
+        assert!(dst2.is_file(), "新归档应保留");
+        let v2 = last_archive_event("s2");
+        assert_eq!(v2.get("keep").and_then(|x| x.as_u64()), Some(0), "{v2}");
+        assert_eq!(
+            v2.get("max_bytes").and_then(|x| x.as_u64()),
+            Some(1024 * 1024),
+            "{v2}"
+        );
+        assert_eq!(v2.get("removed").and_then(|x| x.as_u64()), Some(2), "{v2}");
+        assert_eq!(
+            v2.get("removed_bytes").and_then(|x| x.as_u64()),
+            Some((2 * kib700) as u64),
+            "{v2}"
+        );
+
+        // 3) 始终保留最新一份：1 份旧 700KiB + 新归档 1.2MiB > 1MiB，只删得掉旧的那份
+        let mib1200 = 1200 * 1024;
+        seed("s3", &[(1, kib700)]);
+        let st3 = mk_st("s3", "g-arch4", mib1200);
+        let dst3 = archive_transcript_with(&proj, "s3", &st3, 1_700_000_002, &lg_size)
+            .expect("应归档成功");
+        let ad3 = archive_dir("s3");
+        assert!(!ad3.join("old-1.bin").exists(), "旧归档应被删");
+        assert!(dst3.is_file(), "最新归档必须保留");
+        let v3 = last_archive_event("s3");
+        assert_eq!(v3.get("removed").and_then(|x| x.as_u64()), Some(1), "{v3}");
+        assert_eq!(
+            v3.get("removed_bytes").and_then(|x| x.as_u64()),
+            Some(kib700 as u64),
+            "{v3}"
+        );
+
+        // 4) 单份即超限：只有新归档 1.2MiB > 1MiB，也绝不删最新一份
+        let st4 = mk_st("s4", "g-arch5", mib1200);
+        let dst4 = archive_transcript_with(&proj, "s4", &st4, 1_700_000_003, &lg_size)
+            .expect("应归档成功");
+        assert!(dst4.is_file(), "单份超限也必须保留最新一份");
+        let v4 = last_archive_event("s4");
+        assert_eq!(v4.get("removed").and_then(|x| x.as_u64()), Some(0), "{v4}");
+        assert_eq!(
+            v4.get("removed_bytes").and_then(|x| x.as_u64()),
+            Some(0),
+            "{v4}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 子进程 `insights` 读取轮转后的 goal-watchdog.log（`.1` 分片 + 主文件合并统计），
+    /// `--json` / `--top` / 文本输出均可用。
+    #[test]
+    fn insights_reads_rotated_watchdog_log_e2e() {
+        let root = std::env::temp_dir().join(format!("vg-insights-rot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        let st_dir = root.join("state");
+        let cfgdir = root.join("cfg");
+        let gstate = root.join("gstate");
+        for d in [&proj, &st_dir, &cfgdir, &gstate] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let cfg = cfgdir.join("config.toml");
+        std::fs::write(&cfg, "[logging]\n").unwrap();
+        let p = proj.to_string_lossy().to_string();
+        // .1（旧分片）：va-a-1 nudged ×10、va-b-2 nudged ×3、va-c-3 rotated ×1
+        let mut old = String::new();
+        for i in 0..10 {
+            old.push_str(&format!(
+                "[2023-11-14 22:13:{i:02}] {p} va-a-1 nudged T1 — 旧分片n{i}\n"
+            ));
+        }
+        for i in 0..3 {
+            old.push_str(&format!(
+                "[2023-11-14 22:14:{i:02}] {p} va-b-2 nudged T1 — 旧分片b{i}\n"
+            ));
+        }
+        old.push_str(&format!(
+            "[2023-11-14 22:15:00] {p} va-c-3 rotated T1 — 旧分片rotate\n"
+        ));
+        std::fs::write(gstate.join("goal-watchdog.log.1"), &old).unwrap();
+        // 主文件：va-c-3 rotated ×2、va-x-9 ok ×1
+        let mut main = String::new();
+        main.push_str(&format!(
+            "[2023-11-14 22:16:00] {p} va-c-3 rotated T1 — 新分片rotate1\n"
+        ));
+        main.push_str(&format!(
+            "[2023-11-14 22:16:01] {p} va-c-3 rotated T1 — 新分片rotate2\n"
+        ));
+        main.push_str(&format!(
+            "[2023-11-14 22:16:02] {p} va-x-9 ok T1 — 忽略的动作\n"
+        ));
+        std::fs::write(gstate.join("goal-watchdog.log"), &main).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let tb = cli_binary_near(&exe).expect("应能找到 target/<profile>/vibe-goal");
+        let run_ins = |args: &[&str]| -> String {
+            let out = std::process::Command::new(&tb)
+                .arg("insights")
+                .args(args)
+                .current_dir(&proj)
+                .env("VIBE_GOAL_STATE_DIR", &gstate)
+                .env("VIBE_ANCHOR_STATE_DIR", &st_dir)
+                .env("VIBE_ANCHOR_CONFIG", &cfg)
+                .env_remove("CLAUDE_CODE_SESSION_ID")
+                .env_remove("VIBE_ANCHOR_SESSION")
+                .env_remove("VIBE_ANCHOR_DIR")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "insights 失败：\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        // --json：跨 .1 与主文件合并计数
+        let js: serde_json::Value = serde_json::from_str(&run_ins(&["--json"])).unwrap();
+        assert_eq!(js["nudge_actions"]["nudged"].as_u64(), Some(13), "{js}");
+        assert_eq!(js["nudge_actions"]["rotated"].as_u64(), Some(3), "{js}");
+        assert_eq!(js["nudge_actions"]["ok"].as_u64(), Some(1), "{js}");
+        let nudged = js["nudged_sessions_top"].as_array().unwrap();
+        assert_eq!(nudged[0][0], "va-a-1", "{js}");
+        assert_eq!(nudged[0][1].as_u64(), Some(10), "{js}");
+        assert_eq!(nudged[1][0], "va-b-2", "{js}");
+        assert_eq!(nudged[1][1].as_u64(), Some(3), "{js}");
+        let rotated = js["rotated_sessions_top"].as_array().unwrap();
+        assert_eq!(
+            rotated[0][0], "va-c-3",
+            "旧分片+主文件的 rotate 应合并：{js}"
+        );
+        assert_eq!(rotated[0][1].as_u64(), Some(3), "{js}");
+        let sug: Vec<String> = js["suggestions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s.as_str().unwrap().to_string())
+            .collect();
+        assert!(
+            sug.iter()
+                .any(|s| s.contains("watchdog nudge 热点：va-a-1")),
+            "应给出 nudge 热点建议：{sug:?}"
+        );
+        assert!(
+            sug.iter().any(|s| s.contains("反复 rotate：va-c-3")),
+            "应给出 rotate 热点建议：{sug:?}"
+        );
+        // --top 1：热点列表只取第 1 名
+        let js_top: serde_json::Value =
+            serde_json::from_str(&run_ins(&["--json", "--top", "1"])).unwrap();
+        assert_eq!(js_top["nudged_sessions_top"].as_array().unwrap().len(), 1);
+        assert_eq!(js_top["rotated_sessions_top"].as_array().unwrap().len(), 1);
+        // 文本输出包含 watchdog 统计与热点
+        let text = run_ins(&[]);
+        assert!(text.contains("watchdog 动作："), "{text}");
+        assert!(text.contains("nudge 热点：va-a-1×10"), "{text}");
+        assert!(text.contains("rotate 热点：va-c-3×3"), "{text}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 子进程 `logs --stats`：默认值（10MiB×3、archive 3/256MiB、总上限 80MiB）、
+    /// 自定义 `[logging]`、`--json` 字段与文本输出、`--all` 跨项目汇总。
+    #[test]
+    fn logs_stats_e2e_text_json_defaults_and_custom() {
+        let root = std::env::temp_dir().join(format!("vg-logs-stats-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj_a = root.join("proj-a");
+        let proj_b = root.join("proj-b");
+        let st_dir = root.join("state");
+        let cfgdir = root.join("cfg");
+        for d in [&proj_a, &proj_b, &st_dir, &cfgdir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        // 项目 A 有一个会话与两份归档（10B + 20B）
+        let ad_a = proj_a.join(".vibe-anchor/goal/sessions/s1/archive");
+        std::fs::create_dir_all(&ad_a).unwrap();
+        std::fs::write(
+            proj_a.join(".vibe-anchor/goal/sessions/s1/state.json"),
+            "{}",
+        )
+        .unwrap();
+        std::fs::write(ad_a.join("a.bin"), vec![b'a'; 10]).unwrap();
+        std::fs::write(ad_a.join("b.bin"), vec![b'b'; 20]).unwrap();
+        // 项目 B 归档 30B
+        let ad_b = proj_b.join(".vibe-anchor/goal/sessions/s2/archive");
+        std::fs::create_dir_all(&ad_b).unwrap();
+        std::fs::write(ad_b.join("c.bin"), vec![b'c'; 30]).unwrap();
+        let cfg = cfgdir.join("config.toml");
+        std::fs::write(&cfg, "[logging]\n").unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let tb = cli_binary_near(&exe).expect("应能找到 target/<profile>/vibe-goal");
+
+        // 1) 默认配置 + --json（全新 gstate/state，数值是写入本次 cmd 行之前的快照）
+        let g1 = root.join("g-default-json");
+        std::fs::create_dir_all(&g1).unwrap();
+        std::fs::write(g1.join("goal.log.1"), b"oldgo").unwrap();
+        std::fs::write(g1.join("goal.log"), b"new-goa").unwrap();
+        std::fs::write(g1.join("goal-watchdog.log"), b"wd!").unwrap();
+        std::fs::write(st_dir.join("events.log"), b"evnt").unwrap();
+        let (out1, err1, ok1) =
+            run_logs_cli(&tb, &proj_a, &g1, &st_dir, &cfg, &["--stats", "--json"]);
+        assert!(ok1, "logs --stats --json 失败：{err1}");
+        let js: serde_json::Value = serde_json::from_str(&out1).unwrap();
+        assert_eq!(js["logging"]["goal_log_mb"], 10, "{js}");
+        assert_eq!(js["logging"]["goal_log_keep"], 3, "{js}");
+        assert_eq!(js["logging"]["events_log_mb"], 10, "{js}");
+        assert_eq!(js["logging"]["events_log_keep"], 3, "{js}");
+        assert_eq!(js["logging"]["watchdog_log_mb"], 10, "{js}");
+        assert_eq!(js["logging"]["watchdog_log_keep"], 3, "{js}");
+        assert_eq!(js["logging"]["archive_keep"], 3, "{js}");
+        assert_eq!(js["logging"]["archive_max_mb"], 256, "{js}");
+        assert_eq!(js["logging"]["max_total_mb"], 80, "{js}");
+        assert_eq!(js["goal_log"]["total_bytes"], 12, "{js}");
+        assert_eq!(js["goal_log"]["limit_bytes"], 10485760, "{js}");
+        assert_eq!(js["goal_log"]["keep"], 3, "{js}");
+        let gfiles = js["goal_log"]["files"].as_array().unwrap();
+        assert_eq!(gfiles.len(), 2, "应列出 .1 与主文件：{js}");
+        assert!(
+            gfiles[0]["path"].as_str().unwrap().ends_with("goal.log.1"),
+            "最旧分片排前：{js}"
+        );
+        assert_eq!(js["watchdog_log"]["total_bytes"], 3, "{js}");
+        assert_eq!(js["events_log"]["total_bytes"], 4, "{js}");
+        assert_eq!(js["events_log"]["limit_bytes"], 10485760, "{js}");
+        assert_eq!(js["total_bytes"], 15, "{js}");
+        assert_eq!(js["max_total_bytes"], 83886080, "{js}");
+        assert_eq!(js["archive"]["dirs"], 1, "{js}");
+        assert_eq!(js["archive"]["files"], 2, "{js}");
+        assert_eq!(js["archive"]["bytes"], 30, "{js}");
+        assert_eq!(js["archive"]["archive_keep"], 3, "{js}");
+        assert_eq!(js["archive"]["archive_max_bytes"], 268435456, "{js}");
+        assert_eq!(js["archive"]["projects"][0]["files"], 2, "{js}");
+        assert_eq!(js["archive"]["projects"][0]["bytes"], 30, "{js}");
+
+        // 2) 默认配置文本输出（另起一份状态，避免上次 cmd 行影响）
+        let g2 = root.join("g-default-text");
+        std::fs::create_dir_all(&g2).unwrap();
+        std::fs::write(g2.join("goal.log.1"), b"oldgo").unwrap();
+        std::fs::write(g2.join("goal.log"), b"new-goa").unwrap();
+        std::fs::write(g2.join("goal-watchdog.log"), b"wd!").unwrap();
+        let (out2, err2, ok2) = run_logs_cli(&tb, &proj_a, &g2, &st_dir, &cfg, &["--stats"]);
+        assert!(ok2, "logs --stats 失败：{err2}");
+        assert!(
+            out2.starts_with(&format!(
+                "vibe-goal 日志占用与上限（项目 {}）",
+                proj_a.display()
+            )),
+            "{out2}"
+        );
+        assert!(out2.contains("2 个文件；轮转 10 MiB × 3 份"), "{out2}");
+        assert!(
+            out2.contains("1 个文件；轮转 10 MiB × 3 份"),
+            "watchdog 行：{out2}"
+        );
+        assert!(out2.contains("goal+watchdog 合计"), "{out2}");
+        assert!(out2.contains("80.0 MiB（未超限）"), "{out2}");
+        assert!(out2.contains("与 vibe-anchor 共享"), "{out2}");
+        assert!(
+            out2.contains("1 个归档目录 / 2 份；每目录保留 ≤3 份、≤256 MiB，至少保留最新 1 份"),
+            "{out2}"
+        );
+        assert!(
+            out2.contains(&format!("{} — 2 份 / 30 B", proj_a.display())),
+            "{out2}"
+        );
+
+        // 3) 自定义 [logging] 阈值：JSON 上限与文本说明随之变化
+        let cfg_custom = cfgdir.join("custom.toml");
+        std::fs::write(
+            &cfg_custom,
+            "[logging]\ngoal_log_mb=2\ngoal_log_keep=4\nevents_log_mb=3\nevents_log_keep=5\n\
+             watchdog_log_mb=0\nwatchdog_log_keep=3\narchive_keep=2\narchive_max_mb=7\nmax_total_mb=6\n",
+        )
+        .unwrap();
+        let g3 = root.join("g-custom-json");
+        std::fs::create_dir_all(&g3).unwrap();
+        let (out3, err3, ok3) = run_logs_cli(
+            &tb,
+            &proj_a,
+            &g3,
+            &st_dir,
+            &cfg_custom,
+            &["--stats", "--json"],
+        );
+        assert!(ok3, "自定义配置 --stats --json 失败：{err3}");
+        let js3: serde_json::Value = serde_json::from_str(&out3).unwrap();
+        assert_eq!(js3["logging"]["goal_log_mb"], 2, "{js3}");
+        assert_eq!(js3["logging"]["goal_log_keep"], 4, "{js3}");
+        assert_eq!(js3["logging"]["events_log_keep"], 5, "{js3}");
+        assert_eq!(js3["logging"]["watchdog_log_mb"], 0, "{js3}");
+        assert_eq!(js3["goal_log"]["limit_bytes"], 2097152, "{js3}");
+        assert_eq!(js3["goal_log"]["keep"], 4, "{js3}");
+        assert_eq!(js3["watchdog_log"]["limit_bytes"], 0, "{js3}");
+        assert_eq!(js3["events_log"]["limit_bytes"], 3145728, "{js3}");
+        assert_eq!(js3["max_total_bytes"], 6291456, "{js3}");
+        assert_eq!(js3["archive"]["archive_max_bytes"], 7340032, "{js3}");
+        let g4 = root.join("g-custom-text");
+        std::fs::create_dir_all(&g4).unwrap();
+        let (out4, err4, ok4) = run_logs_cli(&tb, &proj_a, &g4, &st_dir, &cfg_custom, &["--stats"]);
+        assert!(ok4, "自定义配置 --stats 失败：{err4}");
+        assert!(out4.contains("轮转 2 MiB × 4 份"), "{out4}");
+        assert!(out4.contains("不按大小轮转（保留 3 份）"), "{out4}");
+        assert!(out4.contains("≤2 份、≤7 MiB"), "{out4}");
+        assert!(out4.contains("6.0 MiB（未超限）"), "{out4}");
+
+        // 4) --all：registry 登记的第二个项目也计入归档统计
+        let reg = crate::store::Registry {
+            sessions: vec![crate::store::SessionRec {
+                session: "va-b-1".into(),
+                dir: proj_b.to_string_lossy().to_string(),
+                launcher: "cc".into(),
+                command: "claude".into(),
+                args: vec![],
+                mode: "auto".into(),
+                created_at: 100,
+                last_activity: String::new(),
+                last_attached_at: 0,
+                active_secs: 0,
+                last_sample_at: 0,
+                last_state: String::new(),
+            }],
+        };
+        std::fs::write(
+            st_dir.join("sessions.json"),
+            serde_json::to_string(&reg).unwrap(),
+        )
+        .unwrap();
+        let g5 = root.join("g-all");
+        std::fs::create_dir_all(&g5).unwrap();
+        let (out5, err5, ok5) = run_logs_cli(
+            &tb,
+            &proj_a,
+            &g5,
+            &st_dir,
+            &cfg,
+            &["--stats", "--all", "--json"],
+        );
+        assert!(ok5, "logs --stats --all --json 失败：{err5}");
+        let js5: serde_json::Value = serde_json::from_str(&out5).unwrap();
+        assert_eq!(js5["archive"]["dirs"], 2, "应汇总两个项目的归档目录：{js5}");
+        assert_eq!(js5["archive"]["files"], 3, "{js5}");
+        assert_eq!(js5["archive"]["bytes"], 60, "{js5}");
+        let projs = js5["archive"]["projects"].as_array().unwrap();
+        assert_eq!(projs.len(), 2, "{js5}");
+        assert_eq!(projs[0]["files"], 2, "{js5}");
+        assert_eq!(projs[0]["bytes"], 30, "{js5}");
+        assert_eq!(projs[1]["files"], 1, "{js5}");
+        assert_eq!(projs[1]["bytes"], 30, "{js5}");
+        let g6 = root.join("g-all-text");
+        std::fs::create_dir_all(&g6).unwrap();
+        let (out6, err6, ok6) =
+            run_logs_cli(&tb, &proj_a, &g6, &st_dir, &cfg, &["--stats", "--all"]);
+        assert!(ok6, "logs --stats --all 失败：{err6}");
+        assert!(out6.contains("全部项目（2 个）"), "{out6}");
+        assert!(out6.contains(" — 1 份 / 30 B"), "{out6}");
+        assert!(out6.contains(" — 2 份 / 30 B"), "{out6}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 子进程 `logs --prune [--all]`：按 archive_keep 与 archive_max_mb 清理最旧归档，
+    /// 打印释放量、写 archive prune 事件、重复执行提示无需清理、`--json` 字段完整。
+    #[test]
+    fn logs_prune_e2e_keep_size_all_and_event() {
+        let root = std::env::temp_dir().join(format!("vg-logs-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj_a = root.join("proj-a");
+        let proj_b = root.join("proj-b");
+        let st_dir = root.join("state");
+        let cfgdir = root.join("cfg");
+        for d in [&proj_a, &proj_b, &st_dir, &cfgdir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let set_mtime = |p: &Path, secs: u64| {
+            let f = std::fs::File::options().write(true).open(p).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+                .unwrap();
+        };
+        let ad_a = proj_a.join(".vibe-anchor/goal/sessions/s1/archive");
+        std::fs::create_dir_all(&ad_a).unwrap();
+        std::fs::write(
+            proj_a.join(".vibe-anchor/goal/sessions/s1/state.json"),
+            "{}",
+        )
+        .unwrap();
+        let seed = |ad: &Path, prefix: &str, sizes: &[(u64, usize)]| {
+            for (secs, bytes) in sizes {
+                let p = ad.join(format!("{prefix}-{secs}.bin"));
+                std::fs::write(&p, vec![b'x'; *bytes]).unwrap();
+                set_mtime(&p, *secs);
+            }
+        };
+        let cfg = cfgdir.join("config.toml");
+        std::fs::write(&cfg, "[logging]\narchive_keep=1\narchive_max_mb=1\n").unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let tb = cli_binary_near(&exe).expect("应能找到 target/<profile>/vibe-goal");
+
+        // 1) 份数触发：5 份各 10B、keep=1 → 删最旧 4 份（mtime 1..4），只留最新一份
+        seed(&ad_a, "old", &[(1, 10), (2, 10), (3, 10), (4, 10), (5, 10)]);
+        let g1 = root.join("g1");
+        std::fs::create_dir_all(&g1).unwrap();
+        let (out1, err1, ok1) = run_logs_cli(&tb, &proj_a, &g1, &st_dir, &cfg, &["--prune"]);
+        assert!(ok1, "logs --prune 失败：{err1}");
+        let lines: Vec<&str> = out1.lines().collect();
+        assert_eq!(
+            lines[0],
+            "已清理归档：删除 4 份 / 40 B；保留 1 份 / 10 B（每目录 ≤1 份、≤1 MiB，至少保留最新 1 份）",
+            "{out1}"
+        );
+        assert_eq!(
+            lines[1],
+            format!("  {} — 删除 4 份 / 40 B", proj_a.display()),
+            "{out1}"
+        );
+        assert!(ad_a.join("old-5.bin").exists(), "最新一份应保留");
+        assert!(!ad_a.join("old-1.bin").exists() && !ad_a.join("old-4.bin").exists());
+        let entries = goal_log_entries(&g1.join("goal.log"));
+        let prune_ev: Vec<&serde_json::Value> = entries
+            .iter()
+            .filter(|v| log_str(v, "event") == "archive" && log_str(v, "op") == "prune")
+            .collect();
+        assert_eq!(
+            prune_ev.len(),
+            1,
+            "应写入一条 archive prune 事件：{entries:?}"
+        );
+        let v = prune_ev[0];
+        assert!(
+            same_dir(log_str(v, "dir"), &proj_a.to_string_lossy()),
+            "{v}"
+        );
+        assert_eq!(v.get("removed").and_then(|x| x.as_u64()), Some(4), "{v}");
+        assert_eq!(
+            v.get("removed_bytes").and_then(|x| x.as_u64()),
+            Some(40),
+            "{v}"
+        );
+        assert_eq!(v.get("keep").and_then(|x| x.as_u64()), Some(1), "{v}");
+        assert_eq!(
+            v.get("max_bytes").and_then(|x| x.as_u64()),
+            Some(1048576),
+            "{v}"
+        );
+        assert!(
+            log_str(v, "detail").contains("prune 清理旧归档 4 份 / 40 B"),
+            "{v}"
+        );
+
+        // 2) 再次 --prune：已达标 → 打印无需清理，不再写 archive prune 事件
+        let (out2, err2, ok2) = run_logs_cli(&tb, &proj_a, &g1, &st_dir, &cfg, &["--prune"]);
+        assert!(ok2, "二次 --prune 失败：{err2}");
+        assert!(
+            out2.starts_with("已清理归档：无需清理（删除 0 份；保留 1 份 / 10 B）"),
+            "{out2}"
+        );
+        let prune_cnt2 = goal_log_entries(&g1.join("goal.log"))
+            .into_iter()
+            .filter(|v| log_str(v, "event") == "archive" && log_str(v, "op") == "prune")
+            .count();
+        assert_eq!(prune_cnt2, 1, "无需清理时不应再写 prune 事件");
+
+        // 3) 大小触发 + --json：5 份 × 300KiB、keep=0、max=1MiB → 删最旧 2 份 / 600KiB
+        let ad_size = proj_a.join(".vibe-anchor/goal/sessions/s3/archive");
+        std::fs::create_dir_all(&ad_size).unwrap();
+        let kib300 = 300 * 1024usize;
+        seed(
+            &ad_size,
+            "big",
+            &[
+                (1, kib300),
+                (2, kib300),
+                (3, kib300),
+                (4, kib300),
+                (5, kib300),
+            ],
+        );
+        let cfg_size = cfgdir.join("size.toml");
+        std::fs::write(&cfg_size, "[logging]\narchive_keep=0\narchive_max_mb=1\n").unwrap();
+        let g3 = root.join("g3");
+        std::fs::create_dir_all(&g3).unwrap();
+        let (out3, err3, ok3) = run_logs_cli(
+            &tb,
+            &proj_a,
+            &g3,
+            &st_dir,
+            &cfg_size,
+            &["--prune", "--json"],
+        );
+        assert!(ok3, "大小触发 --prune --json 失败：{err3}");
+        let js3: serde_json::Value = serde_json::from_str(&out3).unwrap();
+        assert_eq!(js3["files_removed"], 2, "{js3}");
+        assert_eq!(js3["bytes_removed"], (2 * kib300) as u64, "{js3}");
+        // 保留数含 s1 的 1 份 10B：3×300KiB + 10B
+        assert_eq!(js3["files_kept"], 4, "{js3}");
+        assert_eq!(js3["bytes_kept"], (3 * kib300) as u64 + 10, "{js3}");
+        assert_eq!(js3["archive_keep"], 0, "{js3}");
+        assert_eq!(js3["archive_max_mb"], 1, "{js3}");
+        assert_eq!(js3["projects"][0]["files_removed"], 2, "{js3}");
+        assert_eq!(
+            js3["projects"][0]["bytes_removed"],
+            (2 * kib300) as u64,
+            "{js3}"
+        );
+        assert!(!ad_size.join("big-1.bin").exists() && !ad_size.join("big-2.bin").exists());
+        assert!(ad_size.join("big-3.bin").exists() && ad_size.join("big-5.bin").exists());
+        // 同样的份数触发场景用 --json 再验证一次（独立目录）
+        let ad_json = proj_a.join(".vibe-anchor/goal/sessions/s4/archive");
+        std::fs::create_dir_all(&ad_json).unwrap();
+        seed(
+            &ad_json,
+            "j",
+            &[(1, 10), (2, 10), (3, 10), (4, 10), (5, 10)],
+        );
+        let g4 = root.join("g4");
+        std::fs::create_dir_all(&g4).unwrap();
+        let (out4, err4, ok4) =
+            run_logs_cli(&tb, &proj_a, &g4, &st_dir, &cfg, &["--prune", "--json"]);
+        assert!(ok4, "--prune --json 失败：{err4}");
+        let js4: serde_json::Value = serde_json::from_str(&out4).unwrap();
+        // 本次清 s4 的 4 份（40B）与 s3 因 keep=1 多出的 2 份（600KiB）
+        assert_eq!(js4["files_removed"], 6, "{js4}");
+        assert_eq!(js4["bytes_removed"], 40 + (2 * kib300) as u64, "{js4}");
+        // 保留：s1 1 份 10B + s3 1 份 300KiB + s4 1 份 10B
+        assert_eq!(js4["files_kept"], 3, "{js4}");
+        assert_eq!(js4["bytes_kept"], kib300 as u64 + 20, "{js4}");
+        assert_eq!(js4["projects"][0]["files_removed"], 6, "{js4}");
+        assert_eq!(
+            js4["projects"][0]["bytes_removed"],
+            40 + (2 * kib300) as u64,
+            "{js4}"
+        );
+
+        // 4) --all：登记在 registry 的项目 B 也一起清理；不带 --all 时不动项目 B
+        let ad_b = proj_b.join(".vibe-anchor/goal/sessions/s2/archive");
+        std::fs::create_dir_all(&ad_b).unwrap();
+        seed(&ad_b, "b", &[(1, 10), (2, 10), (3, 10)]);
+        let reg = crate::store::Registry {
+            sessions: vec![crate::store::SessionRec {
+                session: "va-b-1".into(),
+                dir: proj_b.to_string_lossy().to_string(),
+                launcher: "cc".into(),
+                command: "claude".into(),
+                args: vec![],
+                mode: "auto".into(),
+                created_at: 100,
+                last_activity: String::new(),
+                last_attached_at: 0,
+                active_secs: 0,
+                last_sample_at: 0,
+                last_state: String::new(),
+            }],
+        };
+        std::fs::write(
+            st_dir.join("sessions.json"),
+            serde_json::to_string(&reg).unwrap(),
+        )
+        .unwrap();
+        // 不带 --all：只清当前项目（已全部达标，无事可做），B 不动
+        let g5 = root.join("g5");
+        std::fs::create_dir_all(&g5).unwrap();
+        let (_, err5, ok5) = run_logs_cli(&tb, &proj_a, &g5, &st_dir, &cfg, &["--prune", "--json"]);
+        assert!(ok5, "默认 --prune 失败：{err5}");
+        assert!(ad_b.join("b-1.bin").exists(), "不带 --all 时不应清理项目 B");
+        // 带 --all：项目 B 的 3 份被清到 1 份（删 2 份 / 20B）
+        let g6 = root.join("g6");
+        std::fs::create_dir_all(&g6).unwrap();
+        let (out6, err6, ok6) = run_logs_cli(
+            &tb,
+            &proj_a,
+            &g6,
+            &st_dir,
+            &cfg,
+            &["--prune", "--all", "--json"],
+        );
+        assert!(ok6, "--prune --all --json 失败：{err6}");
+        let js6: serde_json::Value = serde_json::from_str(&out6).unwrap();
+        assert_eq!(js6["files_removed"], 2, "{js6}");
+        assert_eq!(js6["bytes_removed"], 20, "{js6}");
+        assert_eq!(js6["projects"].as_array().unwrap().len(), 1, "{js6}");
+        assert!(
+            same_dir(
+                log_str(&js6["projects"][0], "dir"),
+                &proj_b.to_string_lossy()
+            ),
+            "{js6}"
+        );
+        assert!(ad_b.join("b-3.bin").exists() && !ad_b.join("b-1.bin").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 子进程 goal.log 小阈值轮转：goal_log_mb=1、keep=2，连续三次写入越过 1MiB 阈值，
+    /// 验证 `.1`/`.2` 滚动、超出份数删最旧（初始填充标记 `a` 最终消失）。
+    #[test]
+    fn logs_rotation_e2e_goal_log_small_threshold() {
+        let root = std::env::temp_dir().join(format!("vg-rot-goal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        let st_dir = root.join("state");
+        let cfgdir = root.join("cfg");
+        let gstate = root.join("gstate");
+        for d in [&proj, &st_dir, &cfgdir, &gstate] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::create_dir_all(proj.join(".vibe-anchor/goal/sessions/s1")).unwrap();
+        std::fs::write(proj.join(".vibe-anchor/goal/sessions/s1/state.json"), "{}").unwrap();
+        let cfg = cfgdir.join("config.toml");
+        std::fs::write(
+            &cfg,
+            "[logging]\ngoal_log_mb=1\ngoal_log_keep=2\nmax_total_mb=0\n",
+        )
+        .unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let tb = cli_binary_near(&exe).expect("应能找到 target/<profile>/vibe-goal");
+        let mib = 1024 * 1024usize;
+        let pad = |b: u8| -> Vec<u8> { vec![b; mib] };
+        let append = |name: &str, bytes: &[u8]| {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(gstate.join(name))
+                .unwrap();
+            f.write_all(bytes).unwrap();
+        };
+        let read = |p: &Path| std::fs::read(p).unwrap_or_default();
+        let contains = |bytes: &[u8], needle: &str| {
+            bytes.windows(needle.len()).any(|w| w == needle.as_bytes())
+        };
+
+        // 初始主文件 = 1MiB 全 'a'
+        std::fs::write(gstate.join("goal.log"), pad(b'a')).unwrap();
+        // 第 1 次：--stats --json，写入 cmd 行前触发轮转（len ≥ 1MiB）→ .1 = 全 a
+        let (_, err1, ok1) =
+            run_logs_cli(&tb, &proj, &gstate, &st_dir, &cfg, &["--stats", "--json"]);
+        assert!(ok1, "第 1 次调用失败：{err1}");
+        assert_eq!(
+            read(&gstate.join("goal.log.1")),
+            pad(b'a'),
+            ".1 应为 1MiB 全 a"
+        );
+        let main1 = read(&gstate.join("goal.log"));
+        assert!(contains(&main1, "\"event\":\"cmd\""), "新主文件应含 cmd 行");
+        assert!(main1.len() < mib);
+
+        // 第 2 次前：主文件追加 1MiB 全 'b'（凑满阈值），再调用 → .2 = 全 a，.1 = 旧 cmd 行 + 全 b
+        append("goal.log", &pad(b'b'));
+        let main1_len = main1.len();
+        let (_, err2, ok2) =
+            run_logs_cli(&tb, &proj, &gstate, &st_dir, &cfg, &["--stats", "--json"]);
+        assert!(ok2, "第 2 次调用失败：{err2}");
+        assert_eq!(
+            read(&gstate.join("goal.log.2")),
+            pad(b'a'),
+            ".2 应为最旧的全 a"
+        );
+        let f1 = read(&gstate.join("goal.log.1"));
+        assert_eq!(
+            f1.len(),
+            main1_len + mib,
+            ".1 应含第 1 次主文件 + 全 b 填充"
+        );
+        assert!(contains(&f1, "\"event\":\"cmd\""));
+        assert!(f1[main1_len..].iter().all(|x| *x == b'b'));
+        let main2 = read(&gstate.join("goal.log"));
+        assert!(
+            contains(&main2, "\"event\":\"cmd\""),
+            "第 2 次主文件应含 cmd 行"
+        );
+
+        // 第 3 次前：主文件追加 1MiB 全 'c'，再调用 → 超出 keep=2：删最旧（全 a），
+        // .2 = 第 1 次主文件 + 全 b，.1 = 第 2 次主文件 + 全 c，无 .3
+        append("goal.log", &pad(b'c'));
+        let main2_len = main2.len();
+        let (_, err3, ok3) =
+            run_logs_cli(&tb, &proj, &gstate, &st_dir, &cfg, &["--stats", "--json"]);
+        assert!(ok3, "第 3 次调用失败：{err3}");
+        assert!(
+            !gstate.join("goal.log.3").exists(),
+            "超出 keep=2 不应出现 .3"
+        );
+        assert_eq!(
+            read(&gstate.join("goal.log.2")),
+            f1,
+            ".2 应是最旧未删的全 b 分片"
+        );
+        let f1b = read(&gstate.join("goal.log.1"));
+        assert_eq!(
+            f1b.len(),
+            main2_len + mib,
+            ".1 应含第 2 次主文件 + 全 c 填充"
+        );
+        assert!(contains(&f1b, "\"event\":\"cmd\""));
+        assert!(f1b[main2_len..].iter().all(|x| *x == b'c'));
+        let main3 = read(&gstate.join("goal.log"));
+        assert!(
+            contains(&main3, "\"event\":\"cmd\""),
+            "第 3 次主文件应含 cmd 行"
+        );
+        assert!(main3.len() < mib);
+
+        // 第 4 次：主文件未满 1MiB 不再轮转，--stats --json 如实反映 .2/.1/主文件与上限
+        let (out4, err4, ok4) =
+            run_logs_cli(&tb, &proj, &gstate, &st_dir, &cfg, &["--stats", "--json"]);
+        assert!(ok4, "第 4 次调用失败：{err4}");
+        let js: serde_json::Value = serde_json::from_str(&out4).unwrap();
+        assert_eq!(js["logging"]["goal_log_mb"], 1, "{js}");
+        assert_eq!(js["logging"]["goal_log_keep"], 2, "{js}");
+        assert_eq!(js["goal_log"]["limit_bytes"], mib, "{js}");
+        assert_eq!(js["goal_log"]["keep"], 2, "{js}");
+        let files = js["goal_log"]["files"].as_array().unwrap();
+        let names: Vec<&str> = files
+            .iter()
+            .map(|f| {
+                Path::new(f["path"].as_str().unwrap())
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec!["goal.log.2", "goal.log.1", "goal.log"],
+            "分片应按最旧→新列出：{js}"
+        );
+        assert!(!gstate.join("goal.log.3").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 子进程 max_total_mb 总上限：goal.log 与 goal-watchdog.log 跨家族统计，
+    /// 超限时按编号最旧、同编号按路径删备份分片，主文件保留。
+    #[test]
+    fn logs_rotation_e2e_total_cap_cross_family() {
+        let root = std::env::temp_dir().join(format!("vg-rot-total-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        let st_dir = root.join("state");
+        let cfgdir = root.join("cfg");
+        let gstate = root.join("gstate");
+        for d in [&proj, &st_dir, &cfgdir, &gstate] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::create_dir_all(proj.join(".vibe-anchor/goal/sessions/s1")).unwrap();
+        std::fs::write(proj.join(".vibe-anchor/goal/sessions/s1/state.json"), "{}").unwrap();
+        let cfg = cfgdir.join("config.toml");
+        std::fs::write(
+            &cfg,
+            "[logging]\ngoal_log_mb=1\ngoal_log_keep=2\nwatchdog_log_mb=1\nwatchdog_log_keep=2\nmax_total_mb=1\n",
+        )
+        .unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let tb = cli_binary_near(&exe).expect("应能找到 target/<profile>/vibe-goal");
+        let mib = 1024 * 1024usize;
+        let wd_kib = 200 * 1024usize;
+        // goal.log 1MiB（写入时会滚为 goal.log.1）；watchdog 主 200KiB + .1 300KiB
+        std::fs::write(gstate.join("goal.log"), vec![b'a'; mib]).unwrap();
+        std::fs::write(gstate.join("goal-watchdog.log"), vec![b'w'; wd_kib]).unwrap();
+        std::fs::write(gstate.join("goal-watchdog.log.1"), vec![b'x'; 300 * 1024]).unwrap();
+        let (out, err, ok) =
+            run_logs_cli(&tb, &proj, &gstate, &st_dir, &cfg, &["--stats", "--json"]);
+        assert!(ok, "调用失败：{err}");
+        let js: serde_json::Value = serde_json::from_str(&out).unwrap();
+        // 写入 cmd 行时：goal.log 滚为 goal.log.1（1MiB），总量 > 1MiB → 先删同号最旧的
+        // goal-watchdog.log.1（300KiB，仍超）再删 goal.log.1（1MiB，达标）
+        assert!(
+            !gstate.join("goal.log.1").exists(),
+            "goal.log.1 应因总上限被删：{js}"
+        );
+        assert!(
+            !gstate.join("goal-watchdog.log.1").exists(),
+            "goal-watchdog.log.1 应因总上限被删：{js}"
+        );
+        assert!(
+            gstate.join("goal.log").is_file(),
+            "goal.log 主文件必须保留（受单文件轮转约束）"
+        );
+        assert_eq!(
+            std::fs::metadata(gstate.join("goal-watchdog.log"))
+                .unwrap()
+                .len(),
+            wd_kib as u64
+        );
+        assert!(js["max_total_bytes"].as_u64().unwrap() > 0);
+        // 再跑一次：确认只剩主文件，合计约 200KiB + 本次 cmd 行
+        let (out2, err2, ok2) =
+            run_logs_cli(&tb, &proj, &gstate, &st_dir, &cfg, &["--stats", "--json"]);
+        assert!(ok2, "二次调用失败：{err2}");
+        let js2: serde_json::Value = serde_json::from_str(&out2).unwrap();
+        assert_eq!(
+            js2["goal_log"]["files"].as_array().unwrap().len(),
+            1,
+            "goal.log 只剩主文件：{js2}"
+        );
+        assert_eq!(js2["watchdog_log"]["total_bytes"], wd_kib as u64, "{js2}");
+        let total = js2["total_bytes"].as_u64().unwrap();
+        assert!(
+            total > wd_kib as u64 && total < mib as u64 + wd_kib as u64,
+            "合计应约 200KiB + 少量 cmd 行：{js2}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 子进程 goal-watchdog.log 小阈值轮转：watchdog_log_mb=1、keep=2；每次调用前重置
+    /// state 避开同 digest 去重，三次 nudge 越过阈值后 `.1`/`.2` 滚动且最旧分片被删。
+    #[test]
+    fn logs_rotation_e2e_goal_watchdog_small_threshold() {
+        let root = std::env::temp_dir().join(format!("vg-rot-wd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        let bin = root.join("bin");
+        let st_dir = root.join("state");
+        let cfgdir = root.join("cfg");
+        let gstate = root.join("gstate");
+        for d in [&proj, &bin, &st_dir, &cfgdir, &gstate] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let dstr = proj.to_string_lossy().to_string();
+        let bin_s = bin.to_string_lossy().to_string();
+        let cfg = cfgdir.join("config.toml");
+        std::fs::write(
+            &cfg,
+            "[logging]\nwatchdog_log_mb=1\nwatchdog_log_keep=2\nmax_total_mb=0\n",
+        )
+        .unwrap();
+        let panes = root.join("panes.txt");
+        std::fs::write(
+            &panes,
+            format!(
+                "va-a-1\tw1\t%1\t0\t1700000000\t1700000000\t0\tnone\t0\tbash\t{d}\t80\t24\t{d}\tcc\tclaude\tauto\t\t1700000000\t1700000000\n",
+                d = dstr
+            ),
+        )
+        .unwrap();
+        let shim = format!(
+            "#!/bin/sh\ncase \"$*\" in\n *list-panes*) cat \"{p}\"; exit 0;;\n\
+             *capture-pane*) printf '❯ \\n'; exit 0;;\n\
+             *display-message*) printf '0\\n'; exit 0;;\nesac\nexit 0\n",
+            p = panes.display()
+        );
+        std::fs::write(bin.join("tmux"), shim).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perm = std::fs::metadata(bin.join("tmux")).unwrap().permissions();
+            perm.set_mode(0o755);
+            std::fs::set_permissions(bin.join("tmux"), perm).unwrap();
+        }
+        let mut st = state_with(task_with_criteria(1, 1));
+        st.goal_id = "g-w".into();
+        st.lifecycle = L_PURSUING.into();
+        st.stop_hook_driver = true;
+        st.bound_tmux_session = "va-a-1".into();
+        st.transcript_path = String::new();
+        st.context_tokens = 0;
+        let reg = crate::store::Registry {
+            sessions: vec![crate::store::SessionRec {
+                session: "va-a-1".into(),
+                dir: dstr.clone(),
+                launcher: "cc".into(),
+                command: "claude".into(),
+                args: vec![],
+                mode: "auto".into(),
+                created_at: 100,
+                last_activity: String::new(),
+                last_attached_at: 0,
+                active_secs: 0,
+                last_sample_at: 0,
+                last_state: String::new(),
+            }],
+        };
+        std::fs::write(
+            st_dir.join("sessions.json"),
+            serde_json::to_string(&reg).unwrap(),
+        )
+        .unwrap();
+        let run_wd = || -> serde_json::Value {
+            // 每次重置 state，避免同 digest 在 DELIVERY_DEDUP_SECS 内被判 deduped
+            save_state_for(&proj, "aaaa-1111", &st).unwrap();
+            let out = std::process::Command::new(
+                cli_binary_near(&std::env::current_exe().unwrap()).expect("应能找到 vibe-goal"),
+            )
+            .args(["watchdog", "--dir", &dstr, "--auto", "--stall-secs", "600"])
+            .current_dir(&proj)
+            .env("VIBE_ANCHOR_STATE_DIR", &st_dir)
+            .env("VIBE_GOAL_STATE_DIR", &gstate)
+            .env("VIBE_ANCHOR_CONFIG", &cfg)
+            .env(
+                "PATH",
+                format!("{bin_s}:{}", std::env::var("PATH").unwrap_or_default()),
+            )
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("VIBE_ANCHOR_SESSION")
+            .env_remove("VIBE_ANCHOR_DIR")
+            .output()
+            .unwrap();
+            assert!(
+                out.status.success(),
+                "watchdog 子进程失败：\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).unwrap()
+        };
+        let mib = 1024 * 1024usize;
+        let read = |name: &str| std::fs::read(gstate.join(name)).unwrap_or_default();
+        let contains = |bytes: &[u8], needle: &str| {
+            bytes.windows(needle.len()).any(|w| w == needle.as_bytes())
+        };
+        // 初始主文件 1MiB 全 'w'
+        std::fs::write(gstate.join("goal-watchdog.log"), vec![b'w'; mib]).unwrap();
+        // 第 1 次 → 轮转：.1 = 全 w，主文件 = 第 1 次 nudge 行
+        let r1 = run_wd();
+        assert_eq!(r1[0]["action"], "nudged", "{r1}");
+        assert_eq!(read("goal-watchdog.log.1"), vec![b'w'; mib], ".1 应为全 w");
+        let main1 = read("goal-watchdog.log");
+        assert!(contains(&main1, "va-a-1 nudged T1"), "主文件应含 nudge 行");
+        assert!(main1.len() < mib);
+        // 第 2 次：主文件追加 1MiB 'B' → .2 = 全 w，.1 = 第 1 次行 + 全 B
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(gstate.join("goal-watchdog.log"))
+                .unwrap();
+            f.write_all(&vec![b'B'; mib]).unwrap();
+        }
+        let r2 = run_wd();
+        assert_eq!(r2[0]["action"], "nudged", "{r2}");
+        assert_eq!(
+            read("goal-watchdog.log.2"),
+            vec![b'w'; mib],
+            ".2 应为最旧的全 w"
+        );
+        let w1 = read("goal-watchdog.log.1");
+        assert_eq!(w1.len(), main1.len() + mib, ".1 应为第 1 次行 + 全 B");
+        assert!(contains(&w1, "va-a-1 nudged T1"));
+        assert!(w1[main1.len()..].iter().all(|x| *x == b'B'));
+        let main2 = read("goal-watchdog.log");
+        assert!(
+            contains(&main2, "va-a-1 nudged T1"),
+            "第 2 次主文件应含 nudge 行"
+        );
+        // 第 3 次：主文件追加 1MiB 'C' → 超出 keep=2，删最旧（全 w），.2 = 第 1 次行+B，.1 = 第 2 次行+C
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(gstate.join("goal-watchdog.log"))
+                .unwrap();
+            f.write_all(&vec![b'C'; mib]).unwrap();
+        }
+        let r3 = run_wd();
+        assert_eq!(r3[0]["action"], "nudged", "{r3}");
+        assert!(!gstate.join("goal-watchdog.log.3").exists(), "不应出现 .3");
+        assert_eq!(
+            read("goal-watchdog.log.2"),
+            w1,
+            ".2 应是最旧未删的 .1（第 1 次行 + 全 B）"
+        );
+        let w2 = read("goal-watchdog.log.1");
+        assert_eq!(w2.len(), main2.len() + mib, ".1 应为第 2 次行 + 全 C");
+        assert!(contains(&w2, "va-a-1 nudged T1"));
+        assert!(w2[main2.len()..].iter().all(|x| *x == b'C'));
+        let main3 = read("goal-watchdog.log");
+        assert!(
+            contains(&main3, "va-a-1 nudged T1"),
+            "第 3 次主文件应含 nudge 行"
+        );
+        assert!(main3.len() < mib);
+        // 全 w 的最旧分片已被删除
+        let all_bytes = [
+            read("goal-watchdog.log.2"),
+            read("goal-watchdog.log.1"),
+            main3,
+        ];
+        assert!(
+            !all_bytes
+                .iter()
+                .any(|b| b.len() == mib && b.iter().all(|x| *x == b'w')),
+            "最旧的全 w 分片应已被删除"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 子进程 events.log 小阈值轮转：events_log_mb=1、keep=2；human-detach 写
+    /// goal.human-detach 事件时按配置滚动 events.log.1/.2，超出份数删最旧。
+    #[test]
+    fn logs_rotation_e2e_events_small_threshold() {
+        let root = std::env::temp_dir().join(format!("vg-rot-events-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        let st_dir = root.join("state");
+        let cfgdir = root.join("cfg");
+        let gstate = root.join("gstate");
+        for d in [&proj, &st_dir, &cfgdir, &gstate] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let cfg = cfgdir.join("config.toml");
+        std::fs::write(
+            &cfg,
+            "[logging]\nevents_log_mb=1\nevents_log_keep=2\nmax_total_mb=0\n",
+        )
+        .unwrap();
+        let mut st = state_with(task_with_criteria(1, 1));
+        st.goal_id = "g-ev".into();
+        st.session_id = "s1".into();
+        st.lifecycle = L_PURSUING.into();
+        st.paused_by = String::new();
+        save_state_for(&proj, "s1", &st).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let tb = cli_binary_near(&exe).expect("应能找到 target/<profile>/vibe-goal");
+        let run_hd = || {
+            let out = std::process::Command::new(&tb)
+                .args([
+                    "human-detach",
+                    "--dir",
+                    &proj.to_string_lossy(),
+                    "--session-id",
+                    "s1",
+                ])
+                .current_dir(&proj)
+                .env("VIBE_ANCHOR_STATE_DIR", &st_dir)
+                .env("VIBE_GOAL_STATE_DIR", &gstate)
+                .env("VIBE_ANCHOR_CONFIG", &cfg)
+                .env_remove("CLAUDE_CODE_SESSION_ID")
+                .env_remove("VIBE_ANCHOR_SESSION")
+                .env_remove("VIBE_ANCHOR_DIR")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "human-detach 子进程失败：\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let mib = 1024 * 1024usize;
+        let read = |name: &str| std::fs::read(st_dir.join(name)).unwrap_or_default();
+        let contains = |bytes: &[u8], needle: &str| {
+            bytes.windows(needle.len()).any(|w| w == needle.as_bytes())
+        };
+        let append = |bytes: &[u8]| {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(st_dir.join("events.log"))
+                .unwrap();
+            f.write_all(bytes).unwrap();
+        };
+        // 初始 events.log 1MiB 全 'e'
+        std::fs::write(st_dir.join("events.log"), vec![b'e'; mib]).unwrap();
+        // 第 1 次 → 写 goal.human-detach 前先轮转：.1 = 全 e，主文件 = 新事件行
+        run_hd();
+        assert_eq!(read("events.log.1"), vec![b'e'; mib], ".1 应为全 e");
+        let main1 = read("events.log");
+        assert!(
+            contains(&main1, "\"event\":\"goal.human-detach\""),
+            "主文件应含 goal.human-detach 事件：{}",
+            String::from_utf8_lossy(&main1)
+        );
+        assert!(contains(&main1, "\"session\":\"s1\""));
+        assert!(contains(&main1, "\"session_id\":\"s1\""));
+        assert!(contains(&main1, "\"detail\":\"human-detach hook dir="));
+        assert!(main1.len() < mib);
+        // 第 2 次：追加 1MiB 'E' → .2 = 全 e，.1 = 第 1 次主文件 + 全 E
+        append(&vec![b'E'; mib]);
+        run_hd();
+        assert_eq!(read("events.log.2"), vec![b'e'; mib], ".2 应为最旧的全 e");
+        let e1 = read("events.log.1");
+        assert_eq!(e1.len(), main1.len() + mib, ".1 应为第 1 次主文件 + 全 E");
+        assert!(contains(&e1, "\"event\":\"goal.human-detach\""));
+        assert!(e1[main1.len()..].iter().all(|x| *x == b'E'));
+        let main2 = read("events.log");
+        assert!(contains(&main2, "\"event\":\"goal.human-detach\""));
+        // 第 3 次：追加 1MiB 'F' → 超出 keep=2，删最旧（全 e），.2 = 第 1 次主文件+E，.1 = 第 2 次主文件+F
+        append(&vec![b'F'; mib]);
+        run_hd();
+        assert!(!st_dir.join("events.log.3").exists(), "不应出现 .3");
+        assert_eq!(
+            read("events.log.2"),
+            e1,
+            ".2 应是最旧未删的 .1（第 1 次主文件 + 全 E）"
+        );
+        let e2 = read("events.log.1");
+        assert_eq!(e2.len(), main2.len() + mib, ".1 应为第 2 次主文件 + 全 F");
+        assert!(contains(&e2, "\"event\":\"goal.human-detach\""));
+        assert!(e2[main2.len()..].iter().all(|x| *x == b'F'));
+        let main3 = read("events.log");
+        assert!(contains(&main3, "\"event\":\"goal.human-detach\""));
+        assert!(main3.len() < mib);
+        let all_bytes = [read("events.log.2"), read("events.log.1"), main3];
+        assert!(
+            !all_bytes
+                .iter()
+                .any(|b| b.len() == mib && b.iter().all(|x| *x == b'e')),
+            "最旧的全 e 分片应已被删除"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn help_text_mentions_logs_and_logging_config() {
+        let h = help_text();
+        for needle in [
+            "logs [--tail N]",
+            "--watchdog",
+            "--stats",
+            "--prune",
+            "goal.log",
+            "goal-watchdog.log",
+            "events.log",
+            "[logging]",
+            "goal_log_mb=10",
+            "goal_log_keep=3",
+            "events_log_mb=10",
+            "events_log_keep=3",
+            "watchdog_log_mb=10",
+            "watchdog_log_keep=3",
+            "archive_keep=3",
+            "archive_max_mb=256",
+            "max_total_mb=80",
+            "config.toml",
+        ] {
+            assert!(h.contains(needle), "help 缺少 `{needle}`");
+        }
+        assert!(
+            SLASH_COMMAND.contains("logs [--tail N]"),
+            "斜线命令提示缺少 logs"
         );
     }
 }

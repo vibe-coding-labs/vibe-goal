@@ -155,6 +155,45 @@ vibe-goal finish
 
 上下文 ≥ 100k tokens（`GOAL_ROTATE_CONTEXT_TOKENS` 可覆盖）或 transcript ≥ 40 MiB 时，续跑提示与 status 会给出【上下文将满】。`goal rotate` 会把旧 transcript 归档到 `.vibe-anchor/goal/sessions/<session_id>/archive/`，写 `.vibe-anchor/goal/sessions/<session_id>/handoff.md`（目标 / 当前任务 / 验收标准 / 证据 / 下一步），清空 transcript 基线，然后用干净上下文重建托管 tmux 会话（`--va-fresh`，不带 `--continue`）。rotate 按 `--session-id`、tmux 会话绑定或调用进程的 `/proc` 会话定位目标；显式 `--session-id` 找不到时直接拒绝，不会回退到其它会话。新会话的 SessionStart/Stop 提示以【先读交接记录】开头并指向 `handoff.md`。有人连接或会话处于 `hold` 模式时拒绝 rotate。
 
+## logs：操作与运行日志、查看与轮转
+
+所有操作与运行记录都有完整日志可查，并受轮转与磁盘上限约束：
+
+- **`goal.log`**（`~/.local/state/vibe-goal/goal.log`，JSON Lines）：记录子命令调用（`cmd`）、goal 过程历史（`history`）、validate 结果、Stop hook 决策（`hook`）、watchdog 动作、transcript 归档与清理（`archive`）。按 `[logging]` 的 `goal_log_mb` / `goal_log_keep` 轮转为 `goal.log.1..N`，超出份数删最旧分片。
+- **`goal-watchdog.log`**（`~/.local/state/vibe-goal/goal-watchdog.log`）：watchdog 的文本日志，按 `watchdog_log_mb` / `watchdog_log_keep` 同样轮转。
+- **`events.log`**（`~/.local/state/vibe-anchor/events.log`，与 vibe-anchor 共享）：会话级事件（`goal.human-detach`、`goal.rotate` 等），按 `events_log_mb` / `events_log_keep` 轮转。
+- **总上限**：`goal.log` 与 `goal-watchdog.log`（含全部轮转分片）合计超过 `max_total_mb` 时，从最旧分片删起直到不超限；主文件不会被删。
+- **归档保留**：每个 `sessions/<session_id>/archive/` 目录按修改时间从最旧开始清理，始终至少保留最新 1 份；受 `archive_keep`（份数）与 `archive_max_mb`（总大小）限制，在每次归档（`rotate`）与手动 `logs --prune` 时执行。
+
+查看与清理：
+
+```bash
+vibe-goal logs                      # 当前项目最近 50 条（合并读取 goal.log 及轮转分片）
+vibe-goal logs --tail 0 --all       # 全部项目、全部记录
+vibe-goal logs --event watchdog --goal <id> --session <id> --cmd start --json
+vibe-goal logs --watchdog           # 查看 goal-watchdog.log（含分片）
+vibe-goal logs --stats [--json] [--all]   # 各日志/归档占用与上限（文本或 JSON）
+vibe-goal logs --prune [--all] [--json]   # 立即清理旧归档，打印释放份数/字节
+```
+
+阈值与份数来自 `~/.config/vibe-anchor/config.toml` 的 `[logging]`（`VIBE_ANCHOR_CONFIG` 可改路径）；缺省与旧版本兼容：
+
+```toml
+[logging]
+goal_log_mb = 10
+goal_log_keep = 3
+events_log_mb = 10
+events_log_keep = 3
+watchdog_log_mb = 10
+watchdog_log_keep = 3
+archive_keep = 3
+archive_max_mb = 256
+max_total_mb = 80
+```
+
+`0` 表示禁用对应限制（大小阈值 `0` = 不按大小轮转；`keep`/份数 `0` = 不保留分片/不按份数清理；总上限 `0` = 不限制）；归档无论怎么配都至少保留最新 1 份。详见
+[docs/guides/2027-01-02-goal-logs-and-rotation.md](docs/guides/2027-01-02-goal-logs-and-rotation.md)。
+
 ## watchdog 兜底
 
 `goal watchdog [--loop] [--auto] [--all] [--once] [--iterations N] [--stall-secs N]`：
@@ -186,10 +225,11 @@ vibe-goal finish
 | --- | --- |
 | `.vibe-anchor/goal/sessions/<session_id>/state.json` | goal 状态（每个 Claude Code 会话一份；`.vibe-anchor/.gitignore` 忽略 `*`） |
 | `.vibe-anchor/goal/sessions/<session_id>/handoff.md` | rotate 交接记录 |
-| `.vibe-anchor/goal/sessions/<session_id>/archive/` | 归档的旧 transcript |
+| `.vibe-anchor/goal/sessions/<session_id>/archive/` | 归档的旧 transcript（按 `archive_keep` / `archive_max_mb` 清理，始终保留最新 1 份） |
 | `.vibe-anchor/goal/sessions/<session_id>/report.md`、`retro.md`、`review-<task>.md` | 交付产物 |
-| `~/.local/state/vibe-goal/goal-watchdog.log` | watchdog 日志 |
-| `~/.local/state/vibe-anchor/events.log` | 共享事件日志（JSON Lines） |
+| `~/.local/state/vibe-goal/goal.log`（+ `.1..N` 轮转分片） | 结构化操作/运行日志（JSON Lines；默认 10 MiB × 3 份） |
+| `~/.local/state/vibe-goal/goal-watchdog.log`（+ `.1..N` 轮转分片） | watchdog 文本日志（默认 10 MiB × 3 份；与 `goal.log` 合计不超过 `max_total_mb`，默认 80 MiB） |
+| `~/.local/state/vibe-anchor/events.log`（+ `.1..N` 轮转分片） | 共享事件日志（JSON Lines；默认 10 MiB × 3 份） |
 
 state 读写持 `state.lock`（flock），锁内读-改-写；慢 validate 在锁外跑、锁内合并；产物用唯一临时文件 + 原子 rename。项目隔离：子目录会归到最近的项目根，向上查找不越过 `.git` 边界。
 
@@ -201,7 +241,7 @@ state 读写持 `state.lock`（flock），锁内读-改-写；慢 validate 在�
     <session_id>/
       state.json        # 该 Claude Code 会话的 goal 状态
       handoff.md        # rotate 交接
-      archive/          # 归档的旧 transcript
+      archive/          # 归档的旧 transcript（保留规则见 logs 一节）
       report.md / retro.md / review-<task>.md
 ```
 

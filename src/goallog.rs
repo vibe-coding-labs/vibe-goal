@@ -326,4 +326,198 @@ mod tests {
         assert!(removed2.is_empty());
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    #[test]
+    fn write_goal_log_small_threshold_rotates_and_drops_oldest() {
+        let d = tmp_dir("rot");
+        let p = d.join("goal.log");
+        let lg = Logging {
+            goal_log_mb: 1,   // 1 MiB 阈值
+            goal_log_keep: 2, // 保留 .1/.2
+            max_total_mb: 0,  // 关掉总上限，专注单文件轮转
+            ..Logging::default()
+        };
+        let one_mib = lg.goal_max_bytes() as usize;
+        assert_eq!(one_mib, 1024 * 1024);
+        // 未超阈值：写一行追加到主文件，不产生分片（预置内容以换行结尾，保证记录行独立可解析）
+        let mut init = vec![b'a'; one_mib - 101];
+        init.push(b'\n');
+        std::fs::write(&p, init).unwrap();
+        write_goal_log(&p, &lg, "cmd", "first", json!({"cmd": "first"}));
+        assert!(!d.join("goal.log.1").exists());
+        assert!(p.exists());
+        let body = std::fs::read(&p).unwrap();
+        assert!(body.len() > one_mib - 100);
+        // 主文件已 ≥1MiB：下一次写入先轮转，旧内容进 .1，新行写入新主文件
+        assert!(body.len() >= one_mib);
+        write_goal_log(&p, &lg, "cmd", "second", json!({"cmd": "second"}));
+        assert!(d.join("goal.log.1").exists());
+        let shard1 = std::fs::read(d.join("goal.log.1")).unwrap();
+        assert!(
+            shard1.len() >= one_mib - 101 && shard1.len() < 2 * one_mib,
+            "轮转的是写前已有的主文件内容（含 first 行），长度 {}",
+            shard1.len()
+        );
+        assert!(String::from_utf8_lossy(&shard1).contains("\"first\""));
+        let main = std::fs::read_to_string(&p).unwrap();
+        assert!(
+            main.contains("\"second\"") && !main.contains("\"first\""),
+            "{main}"
+        );
+        // 把主文件补到阈值（追加保留 second 行），再写 third → 旧 .1（first）挪到 .2
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+            let cur = std::fs::metadata(&p).unwrap().len() as usize;
+            f.write_all(&vec![b'p'; one_mib - cur]).unwrap();
+        }
+        write_goal_log(&p, &lg, "cmd", "third", json!({"cmd": "third"}));
+        assert_eq!(
+            std::fs::metadata(d.join("goal.log.1")).unwrap().len() as usize,
+            one_mib,
+            ".1 是写前补齐到阈值的主文件（second 行 + 填充字节）"
+        );
+        let shard2 = std::fs::read_to_string(d.join("goal.log.2")).unwrap();
+        assert!(shard2.contains("\"first\""), "旧的 .1 挪到 .2");
+        let events_of = |path: &Path| -> Vec<String> {
+            crate::events::read_all_lines(path)
+                .iter()
+                .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+                .filter_map(|v| v["cmd"].as_str().map(|s| s.to_string()))
+                .collect()
+        };
+        assert_eq!(events_of(&p), vec!["first", "second", "third"]);
+        // 再滚一次（用 unique 标记区分各代内容）：超 keep=2 时最旧 .2（first）被删，不出现 .3
+        std::fs::write(d.join("goal.log.2"), vec![b'2'; 16]).unwrap();
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+            let cur = std::fs::metadata(&p).unwrap().len() as usize;
+            f.write_all(&vec![b'q'; one_mib - cur]).unwrap();
+        }
+        write_goal_log(&p, &lg, "cmd", "fourth", json!({"cmd": "fourth"}));
+        assert!(!d.join("goal.log.3").exists());
+        let main = std::fs::read_to_string(&p).unwrap();
+        assert!(main.contains("\"fourth\""));
+        let events = events_of(&p);
+        assert_eq!(
+            events,
+            vec!["second", "third", "fourth"],
+            "first 被作为最旧分片删除"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn write_goal_log_honors_disabled_rotation_and_keep_zero() {
+        let d = tmp_dir("rotoff");
+        let p = d.join("goal.log");
+        // goal_log_mb=0：关闭大小轮转，超大数据也全写主文件
+        let off = Logging {
+            goal_log_mb: 0,
+            max_total_mb: 0,
+            ..Logging::default()
+        };
+        std::fs::write(&p, vec![b'x'; 2 * 1024 * 1024]).unwrap();
+        write_goal_log(&p, &off, "cmd", "off", json!({"cmd": "off"}));
+        assert!(!d.join("goal.log.1").exists());
+        assert!(p.exists());
+        // goal_log_keep=0：达到阈值时主文件直接丢弃，不保留分片
+        let zero = Logging {
+            goal_log_mb: 1,
+            goal_log_keep: 0,
+            max_total_mb: 0,
+            ..Logging::default()
+        };
+        write_goal_log(&p, &zero, "cmd", "zero", json!({"cmd": "zero"}));
+        assert!(!d.join("goal.log.1").exists());
+        assert!(p.exists());
+        let s = std::fs::read_to_string(&p).unwrap();
+        assert!(s.contains("\"zero\""));
+        assert!(s.len() < 4096, "旧内容被丢弃，主文件只留新行");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn enforce_total_cap_boundaries_and_oldest_first() {
+        let d = tmp_dir("capb");
+        let p = d.join("goal.log");
+        let wd = d.join("goal-watchdog.log");
+        let mb = 1024 * 1024u64;
+        let lg = Logging {
+            max_total_mb: 1,
+            ..Logging::default()
+        };
+        // 主文件占位 + goal.log.1 300KiB + goal-watchdog.log.2 300KiB，先算未超限
+        std::fs::write(&p, vec![b'm'; 300 * 1024]).unwrap();
+        std::fs::write(&wd, b"main-wd\n").unwrap();
+        std::fs::write(d.join("goal.log.1"), vec![b'g'; 300 * 1024]).unwrap();
+        std::fs::write(d.join("goal-watchdog.log.2"), vec![b'w'; 300 * 1024]).unwrap();
+        let (t0, _) = {
+            let (a, _) = log_family_bytes(&p);
+            let (b, _) = log_family_bytes(&wd);
+            (a + b, ())
+        };
+        assert!(t0 < mb, "{t0} < {mb}");
+        assert!(enforce_total_cap(&p, &lg).is_empty(), "未超不删");
+        // 刚好等于上限：不删（<= limit）
+        std::fs::write(
+            d.join("goal-watchdog.log.1"),
+            vec![b'e'; (mb - t0) as usize],
+        )
+        .unwrap();
+        let (t, _) = {
+            let (a, _) = log_family_bytes(&p);
+            let (b, _) = log_family_bytes(&wd);
+            (a + b, ())
+        };
+        assert_eq!(t, mb);
+        assert!(enforce_total_cap(&p, &lg).is_empty(), "等于上限不删");
+        // 刚超 1 字节：从编号最大的最旧分片（goal-watchdog.log.2）删起
+        std::fs::write(d.join("goal-watchdog.log.2"), vec![b'W'; 300 * 1024 + 1]).unwrap();
+        let removed = enforce_total_cap(&p, &lg);
+        assert_eq!(removed.len(), 1, "删一份就够：{removed:?}");
+        assert_eq!(removed[0].0, d.join("goal-watchdog.log.2"));
+        assert_eq!(removed[0].1, 300 * 1024 + 1);
+        assert!(p.exists() && wd.exists(), "主文件永不删");
+        assert!(d.join("goal.log.1").exists());
+        assert!(d.join("goal-watchdog.log.1").exists());
+        let (a, _) = log_family_bytes(&p);
+        let (b, _) = log_family_bytes(&wd);
+        assert!(a + b <= mb);
+        // 大量超限：按编号从大到小删到不超限，主文件仍保留
+        for k in 1..=5u32 {
+            std::fs::write(d.join(format!("goal.log.{k}")), vec![b'g'; 400 * 1024]).unwrap();
+            std::fs::write(
+                d.join(format!("goal-watchdog.log.{k}")),
+                vec![b'w'; 400 * 1024],
+            )
+            .unwrap();
+        }
+        // 主文件 ≈300K + 400K*10 ≈ 4.3MiB > 1MiB
+        let removed = enforce_total_cap(&p, &lg);
+        assert!(removed.len() >= 9, "{}", removed.len());
+        // 删除顺序：编号最大的（5）先删，同编号按路径字典序（goal-watchdog < goal）
+        assert_eq!(removed[0].0, d.join("goal-watchdog.log.5"));
+        assert_eq!(removed[1].0, d.join("goal.log.5"));
+        assert_eq!(removed[2].0, d.join("goal-watchdog.log.4"));
+        assert!(p.exists() && wd.exists());
+        let (a, _) = log_family_bytes(&p);
+        let (b, _) = log_family_bytes(&wd);
+        assert!(a + b <= mb, "{} > {}", a + b, mb);
+        // max_total_mb=0 关闭总上限：无论多大都不删
+        let off = Logging {
+            max_total_mb: 0,
+            ..Logging::default()
+        };
+        for k in 1..=3u32 {
+            std::fs::write(
+                d.join(format!("goal-watchdog.log.{k}")),
+                vec![b'w'; 400 * 1024],
+            )
+            .unwrap();
+        }
+        assert!(enforce_total_cap(&p, &off).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

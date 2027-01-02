@@ -59,7 +59,7 @@ pub struct Config {
 /// 日志轮转与磁盘占用上限。默认值保持历史行为兼容：
 /// events.log 10 MiB × 3 份、新增 goal.log 10 MiB × 3 份、watchdog 日志 10 MiB × 3 份、
 /// 每会话归档保留 3 份且 ≤256 MiB、goal 自有日志总上限 80 MiB（= 2 × 10 × 4）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Logging {
     /// goal.log 单文件轮转阈值（MiB）；0 = 不按大小轮转

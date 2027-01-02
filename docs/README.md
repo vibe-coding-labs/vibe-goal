@@ -18,6 +18,7 @@
 - [2026-12-29 预算识别与「何时停」方法论](guides/2026-12-29-budget-and-stopping.md) — 提示词预算如何自动识别成 goal 预算，以及任务完成度/预算利用率/停滞后该怎么继续或收尾。
 - [2027-01-02 省 token 三条规则、100k 上下文阈值与交付链接规范](guides/2027-01-02-token-efficiency.md) — token ≈ 往返 × 每往返上下文、cache_read 占 96% 的实测归因（均值 83k、p90 111k、26% 往返超 100k），批量往返/禁止整文件 dump 三条硬规则、阈值从 150k 降到 100k 的取值依据，以及交付给用户的链接一律绝对 URL 或绝对路径的规范与复核命令。
 - [2027-01-01 report / review / retro 改成「说人话」](guides/2027-01-01-report-review-retro-readability.md) — 交付报告/审查单/复盘改为结论先行、「结论→关键结果→验证→附录」分层展开，方法论与门控翻成中文说明，证据按句换行、限长截断并按指纹去重，并加入给用户的最终汇报四段模板。
+- [2027-01-02 vibe-goal 日志与轮转](guides/2027-01-02-goal-logs-and-rotation.md) — goal.log / goal-watchdog.log / events.log 与 archive 各自记录什么，`vibe-goal logs`（含 `--stats`、`--prune`、`--json`、`--watchdog`）各参数，三组轮转与 `max_total_mb` 总上限、归档 `archive_keep`/`archive_max_mb` 保留规则，以及 `~/.config/vibe-anchor/config.toml` 的 `[logging]` 默认值与配置示例。
 
 ## design
 

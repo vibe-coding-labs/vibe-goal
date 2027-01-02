@@ -159,6 +159,45 @@ the early-stop saving (`early-stopped 60 turns (60% saved)`).
 
 When context ≥ 100k tokens (`GOAL_ROTATE_CONTEXT_TOKENS` overrides) or the transcript ≥ 40 MiB, prompts and status show 【上下文将满】. `goal rotate` archives the old transcript to `.vibe-anchor/goal/sessions/<session_id>/archive/`, writes `.vibe-anchor/goal/sessions/<session_id>/handoff.md` (goal / current task / criteria / evidence / next steps), clears the transcript baseline, then rebuilds the managed tmux session with a clean context (`--va-fresh`, no `--continue`). Rotate locates the session by `--session-id`, by tmux session binding, or by the calling `/proc` session; an explicit `--session-id` that does not exist is refused instead of falling back to another session. The new session's SessionStart/Stop prompt starts with 【先读交接记录】 and points to `handoff.md`. Rotate is refused while a client is attached or the session is in `hold` mode.
 
+## logs: operation and runtime logs, viewing and rotation
+
+Every operation and runtime record has a complete log you can inspect, bounded by rotation and disk caps:
+
+- **`goal.log`** (`~/.local/state/vibe-goal/goal.log`, JSON Lines): records subcommand calls (`cmd`), goal process history (`history`), validate results, Stop hook decisions (`hook`), watchdog actions, and transcript archive / pruning (`archive`). Rotates to `goal.log.1..N` per `[logging]` `goal_log_mb` / `goal_log_keep`; shards beyond the keep count drop the oldest.
+- **`goal-watchdog.log`** (`~/.local/state/vibe-goal/goal-watchdog.log`): watchdog text log, rotated by `watchdog_log_mb` / `watchdog_log_keep`.
+- **`events.log`** (`~/.local/state/vibe-anchor/events.log`, shared with vibe-anchor): session-level events (`goal.human-detach`, `goal.rotate`, ...), rotated by `events_log_mb` / `events_log_keep`.
+- **Total cap**: when `goal.log` + `goal-watchdog.log` (including all rotated shards) exceed `max_total_mb`, the oldest shards are deleted first until within the cap; the main file is never deleted.
+- **Archive retention**: each `sessions/<session_id>/archive/` directory is pruned oldest-first by modification time and always keeps at least the newest file; bounded by `archive_keep` (count) and `archive_max_mb` (total size), applied on every archive (`rotate`) and on manual `logs --prune`.
+
+Viewing and pruning:
+
+```bash
+vibe-goal logs                      # current project, last 50 entries (merges goal.log + rotated shards)
+vibe-goal logs --tail 0 --all       # all projects, all entries
+vibe-goal logs --event watchdog --goal <id> --session <id> --cmd start --json
+vibe-goal logs --watchdog           # view goal-watchdog.log (including shards)
+vibe-goal logs --stats [--json] [--all]   # per-log / archive usage and limits (text or JSON)
+vibe-goal logs --prune [--all] [--json]   # prune old archives now and print freed count / bytes
+```
+
+Thresholds and keep counts come from the `[logging]` table in `~/.config/vibe-anchor/config.toml` (`VIBE_ANCHOR_CONFIG` overrides the path); defaults are backward compatible:
+
+```toml
+[logging]
+goal_log_mb = 10
+goal_log_keep = 3
+events_log_mb = 10
+events_log_keep = 3
+watchdog_log_mb = 10
+watchdog_log_keep = 3
+archive_keep = 3
+archive_max_mb = 256
+max_total_mb = 80
+```
+
+`0` disables the corresponding limit (size threshold `0` = no size rotation; keep/count `0` = keep no shards / no count-based pruning; total cap `0` = unlimited); archives always keep at least the newest file. See
+[docs/guides/2027-01-02-goal-logs-and-rotation.md](docs/guides/2027-01-02-goal-logs-and-rotation.md) (Chinese).
+
 ## Watchdog
 
 `goal watchdog [--loop] [--auto] [--all] [--once] [--iterations N] [--stall-secs N]`:
@@ -190,10 +229,11 @@ With vibe-anchor:
 | --- | --- |
 | `.vibe-anchor/goal/sessions/<session_id>/state.json` | goal state, one per Claude Code session (`.vibe-anchor/.gitignore` ignores `*`) |
 | `.vibe-anchor/goal/sessions/<session_id>/handoff.md` | rotate handoff record |
-| `.vibe-anchor/goal/sessions/<session_id>/archive/` | archived old transcripts |
+| `.vibe-anchor/goal/sessions/<session_id>/archive/` | archived old transcripts (pruned by `archive_keep` / `archive_max_mb`, always keeping at least the newest file) |
 | `.vibe-anchor/goal/sessions/<session_id>/report.md`, `retro.md`, `review-<task>.md`, `audit.json` | deliverables |
-| `~/.local/state/vibe-goal/goal-watchdog.log` | watchdog log |
-| `~/.local/state/vibe-anchor/events.log` | shared event log (JSON Lines) |
+| `~/.local/state/vibe-goal/goal.log` (+ `.1..N` rotation shards) | structured operation/runtime log (JSON Lines; default 10 MiB × 3) |
+| `~/.local/state/vibe-goal/goal-watchdog.log` (+ `.1..N` rotation shards) | watchdog text log (default 10 MiB × 3; together with `goal.log` capped by `max_total_mb`, default 80 MiB) |
+| `~/.local/state/vibe-anchor/events.log` (+ `.1..N` rotation shards) | shared event log (JSON Lines; default 10 MiB × 3) |
 
 State reads/writes hold `state.lock` (flock) with read-modify-write inside the lock; slow validate runs outside the lock and merges inside; artifacts use unique temp files + atomic rename. Project isolation: subdirectories redirect to the nearest project root, upward lookup stops at the `.git` boundary.
 
@@ -205,7 +245,7 @@ State reads/writes hold `state.lock` (flock) with read-modify-write inside the l
     <session_id>/
       state.json        # goal state for this Claude Code session
       handoff.md        # rotate handoff
-      archive/          # archived transcripts
+      archive/          # archived transcripts (retention rules: see the logs section)
       report.md / retro.md / review-<task>.md
 ```
 
