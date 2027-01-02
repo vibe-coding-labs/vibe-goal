@@ -171,10 +171,16 @@ vibe-goal finish
 vibe-goal logs                      # 当前项目最近 50 条（合并读取 goal.log 及轮转分片）
 vibe-goal logs --tail 0 --all       # 全部项目、全部记录
 vibe-goal logs --event watchdog --goal <id> --session <id> --cmd start --json
+vibe-goal logs --outcome err,timeout --since 2h        # 按结果与时间窗口过滤（epoch / YYYY-MM-DD / 10m、2h、1d）
+vibe-goal logs --grep rotate --until "2027-01-02 12:00"  # 对字符串字段做不区分大小写子串匹配；--until 只给日期截止到当天 23:59:59
+vibe-goal logs --events --tail 20   # 查看共享的 events.log（会话级事件，含轮转分片）
+vibe-goal logs --summary --json     # 汇总匹配结果：事件次数、cmd 成功率与耗时、错误 Top、时间范围
 vibe-goal logs --watchdog           # 查看 goal-watchdog.log（含分片）
-vibe-goal logs --stats [--json] [--all]   # 各日志/归档占用与上限（文本或 JSON）
+vibe-goal logs --stats [--json] [--all]   # 各日志/归档占用与上限（含 units_note、stats_extra）
 vibe-goal logs --prune [--all] [--json]   # 立即清理旧归档，打印释放份数/字节
 ```
+
+可读输出带上操作闭环字段：`cmd` 行显示 `sub`（旧记录回退 `cmd`）、有退出码时显示 `exit=<退出码>`，以及非空的 `goal=` / `session=`；`validate` 行把 `outcome=timeout` 显示为 `timeout（超时）`，并追加非空的 `goal=` / `session=` / `cursor=`。`vibe-goal insights` 还会读取整个 `goal.log` 输出「操作日志统计（goal.log）」段（`--json` 新增 `log_events`、`cmd_outcomes`、`cmd_success_rate`、`slowest_cmds`、`errors_top`、`recent_errors`）。
 
 阈值与份数来自 `~/.config/vibe-anchor/config.toml` 的 `[logging]`（`VIBE_ANCHOR_CONFIG` 可改路径）；缺省与旧版本兼容：
 

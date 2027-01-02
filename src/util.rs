@@ -334,26 +334,28 @@ pub fn fmt_time(secs: i64) -> String {
 }
 
 #[allow(non_camel_case_types)]
-type libc_time_t = i64;
+pub(crate) type libc_time_t = i64;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct libc_tm {
-    tm_sec: i32,
-    tm_min: i32,
-    tm_hour: i32,
-    tm_mday: i32,
-    tm_mon: i32,
-    tm_year: i32,
-    tm_wday: i32,
-    tm_yday: i32,
-    tm_isdst: i32,
-    tm_gmtoff: i64,
-    tm_zone: *const i8,
+pub(crate) struct libc_tm {
+    pub tm_sec: i32,
+    pub tm_min: i32,
+    pub tm_hour: i32,
+    pub tm_mday: i32,
+    pub tm_mon: i32,
+    pub tm_year: i32,
+    pub tm_wday: i32,
+    pub tm_yday: i32,
+    pub tm_isdst: i32,
+    pub tm_gmtoff: i64,
+    pub tm_zone: *const i8,
 }
 
 unsafe extern "C" {
-    fn localtime_r(timep: *const libc_time_t, result: *mut libc_tm) -> *mut libc_tm;
+    pub(crate) fn localtime_r(timep: *const libc_time_t, result: *mut libc_tm) -> *mut libc_tm;
+    /// 本地时间结构（含 tm_isdst=-1 自动判断夏令时）→ epoch 秒；失败返回 -1。
+    pub(crate) fn mktime(tm: *mut libc_tm) -> libc_time_t;
 }
 
 /// 按显示宽度换行（用于需要完整展示绝对路径的表格单元格）。不限列数，不会截断。

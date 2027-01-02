@@ -24,3 +24,4 @@
 
 - [2026-12-31 官网设计与实现](design/2026-12-31-website.md) — website/ 的技术栈、页面结构、右上角 GitHub 徽标的 star 数缓存与降级、构建守卫与发布链路；暖色纸感设计系统、CSS 3D 轨道场景与 `npm run verify` 的渲染断言清单（第一轮，截图已被下一轮取代）。
 - [2027-01-01 官网第二轮：把重点砸到脸上](design/2027-01-01-website-poster-and-live-viz.md) — 传单式的视觉层级规则（首屏唯一主张、每区块 48px 断言、每屏必有焦点、正文 ≥16px）、四组只播一次的数据可视化与减动效行为、`verify` 的 4b~4f 断言清单，以及把 validate 从贴着超时降到 70s 的滚动揭示修法；附三档新截图。
+- [2027-01-02 vibe-goal 日志与可观测设计](design/2027-01-02-observability.md) — 日志分层（goal.log / goal-watchdog.log / events.log / archive）、`goal.log` 全事件与字段（含 cmd 的 `sub`/`exit_code` 与 validate 的 `goal_id`/`session_id`/`cursor`）、`logs` 全部查询参数与时间解析、`logs --summary` 与 `logs --stats`（`units_note`、`stats_extra`）字段、`insights` 操作日志统计段、三层轮转上限与对应测试清单。

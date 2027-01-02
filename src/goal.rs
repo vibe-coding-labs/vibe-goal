@@ -10638,6 +10638,45 @@ pub struct InsightGoal {
     pub stale_days: f64,
 }
 
+/// 单条最慢 cmd 记录（cmd / outcome / 耗时）。
+#[derive(Debug, Clone, Default, serde::Serialize, PartialEq)]
+pub struct InsightSlowCmd {
+    pub cmd: String,
+    pub outcome: String,
+    pub duration_ms: u64,
+}
+
+/// 错误文本计数条目（`errors_top`）。
+#[derive(Debug, Clone, Default, serde::Serialize, PartialEq)]
+pub struct InsightErrorCount {
+    pub error: String,
+    pub count: usize,
+}
+
+/// 最近一条 cmd 失败记录（`recent_errors`）。
+#[derive(Debug, Clone, Default, serde::Serialize, PartialEq)]
+pub struct InsightRecentError {
+    pub ts: i64,
+    pub time: String,
+    pub cmd: String,
+    pub outcome: String,
+    pub duration_ms: u64,
+    pub error: String,
+}
+
+/// goal.log 操作日志统计（事件分布 / cmd 成败 / 成功率 / 最慢命令 / 错误 Top / 最近失败）。
+#[derive(Debug, Clone, Default, serde::Serialize, PartialEq)]
+pub struct LogObservability {
+    pub log_events: std::collections::BTreeMap<String, usize>,
+    pub cmd_outcomes: std::collections::BTreeMap<String, usize>,
+    /// cmd 成功率：ok / 全部 cmd 事件，范围 0.0~1.0；无 cmd 事件时为 0.0
+    pub cmd_success_rate: f64,
+    pub slowest_cmds: Vec<InsightSlowCmd>,
+    pub errors_top: Vec<InsightErrorCount>,
+    /// 最近若干条（最多 5 条）cmd 失败，按时间升序（最旧在前、最新在后）
+    pub recent_errors: Vec<InsightRecentError>,
+}
+
 /// 机器级洞察结果。
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct Insights {
@@ -10663,6 +10702,13 @@ pub struct Insights {
     pub tools_per_call: f64,
     /// 每往返平均上下文最高的 goal（前 N 条，来自 token_top 之外的全量排序）
     pub context_heavy_top: Vec<InsightGoal>,
+    /// goal.log 操作日志统计（由 `build_log_observability` 填充；`build_insights` 保持原签名不变，默认空）
+    pub log_events: std::collections::BTreeMap<String, usize>,
+    pub cmd_outcomes: std::collections::BTreeMap<String, usize>,
+    pub cmd_success_rate: f64,
+    pub slowest_cmds: Vec<InsightSlowCmd>,
+    pub errors_top: Vec<InsightErrorCount>,
+    pub recent_errors: Vec<InsightRecentError>,
 }
 
 fn insight_from_state(dir: &Path, st: &GoalState, now: i64) -> InsightGoal {
@@ -10871,6 +10917,108 @@ pub(crate) fn build_insights(
     out
 }
 
+/// 纯聚合 goal.log 行（跨 `.1..N` 分片与主文件、旧→新）：事件分布、cmd 成败计数、
+/// 成功率、最慢命令、错误 Top、最近 cmd 失败。坏行 / 非 JSON 行静默跳过。
+pub(crate) fn build_log_observability(goal_lines: &[String], top: usize) -> LogObservability {
+    use std::collections::BTreeMap;
+    let mut out = LogObservability::default();
+    let mut errors: BTreeMap<String, usize> = BTreeMap::new();
+    let mut slow: Vec<InsightSlowCmd> = Vec::new();
+    let mut cmd_total: usize = 0;
+    let mut cmd_ok: usize = 0;
+    let mut recents: Vec<InsightRecentError> = Vec::new();
+    for line in goal_lines {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+            continue;
+        };
+        if !v.is_object() {
+            continue;
+        }
+        let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("");
+        let ev = s("event");
+        if ev.is_empty() {
+            continue;
+        }
+        *out.log_events.entry(ev.to_string()).or_insert(0) += 1;
+        let outcome = s("outcome");
+        let err = s("error");
+        let dur = v.get("duration_ms").and_then(|x| x.as_u64()).unwrap_or(0);
+        if ev == "cmd" {
+            cmd_total += 1;
+            if !outcome.is_empty() {
+                *out.cmd_outcomes.entry(outcome.to_string()).or_insert(0) += 1;
+            }
+            if outcome == "ok" {
+                cmd_ok += 1;
+            }
+            let cmd = s("cmd");
+            if cmd.is_empty() && outcome.is_empty() && dur == 0 {
+                // 空壳 cmd 行（缺 cmd/outcome/duration 的脏数据）不计入耗时排行
+            } else {
+                slow.push(InsightSlowCmd {
+                    cmd: cmd.to_string(),
+                    outcome: outcome.to_string(),
+                    duration_ms: dur,
+                });
+            }
+            if !err.is_empty() || (!outcome.is_empty() && outcome != "ok") {
+                let ts = v.get("ts").and_then(|x| x.as_i64()).unwrap_or(0);
+                let time = v
+                    .get("time")
+                    .and_then(|x| x.as_str())
+                    .filter(|t| !t.is_empty())
+                    .map(|t| t.to_string())
+                    .unwrap_or_else(|| crate::util::fmt_time(ts));
+                recents.push(InsightRecentError {
+                    ts,
+                    time,
+                    cmd: cmd.to_string(),
+                    outcome: outcome.to_string(),
+                    duration_ms: dur,
+                    error: err.to_string(),
+                });
+            }
+        }
+        if !err.is_empty() {
+            *errors.entry(err.to_string()).or_insert(0) += 1;
+        }
+    }
+    out.cmd_success_rate = if cmd_total == 0 {
+        0.0
+    } else {
+        cmd_ok as f64 / cmd_total as f64
+    };
+    slow.sort_by(|a, b| {
+        b.duration_ms
+            .cmp(&a.duration_ms)
+            .then_with(|| a.cmd.cmp(&b.cmd))
+            .then_with(|| a.outcome.cmp(&b.outcome))
+    });
+    slow.truncate(top);
+    out.slowest_cmds = slow;
+    let mut err_pairs: Vec<(String, usize)> = errors.into_iter().collect();
+    err_pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    err_pairs.truncate(top);
+    out.errors_top = err_pairs
+        .into_iter()
+        .map(|(error, count)| InsightErrorCount { error, count })
+        .collect();
+    recents.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.cmd.cmp(&b.cmd)));
+    let start = recents.len().saturating_sub(5);
+    out.recent_errors = recents.split_off(start);
+    out
+}
+
+/// 把 goal.log 操作日志统计并入 Insights（保持 `build_insights` 原签名与纯函数不变）。
+pub(crate) fn attach_log_observability(ins: &mut Insights, obs: LogObservability) {
+    ins.log_events = obs.log_events;
+    ins.cmd_outcomes = obs.cmd_outcomes;
+    ins.cmd_success_rate = obs.cmd_success_rate;
+    ins.slowest_cmds = obs.slowest_cmds;
+    ins.errors_top = obs.errors_top;
+    ins.recent_errors = obs.recent_errors;
+}
+
 fn render_insights(ins: &Insights) -> String {
     let mut out = String::new();
     out.push_str(&format!(
@@ -10961,6 +11109,61 @@ fn render_insights(ins: &Insights) -> String {
             ));
         }
     }
+    // 操作日志统计（goal.log）：事件分布、cmd 成功率、最慢命令、错误 Top、最近失败
+    if ins.log_events.is_empty() {
+        out.push_str("操作日志统计（goal.log）：0 条\n");
+    } else {
+        out.push_str("操作日志统计（goal.log）：\n");
+        out.push_str("  事件分布：");
+        out.push_str(
+            &ins.log_events
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(" · "),
+        );
+        out.push('\n');
+        let cmd_total: usize = ins.cmd_outcomes.values().sum();
+        if cmd_total > 0 {
+            out.push_str(&format!(
+                "  cmd 成功率：{:.1}%（{}）\n",
+                ins.cmd_success_rate * 100.0,
+                ins.cmd_outcomes
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            ));
+        } else {
+            out.push_str("  cmd 成功率：-（无 cmd 事件）\n");
+        }
+        if !ins.slowest_cmds.is_empty() {
+            out.push_str("  最慢命令：");
+            out.push_str(
+                &ins.slowest_cmds
+                    .iter()
+                    .map(|c| format!("{} {} {}ms", c.cmd, c.outcome, c.duration_ms))
+                    .collect::<Vec<_>>()
+                    .join("；"),
+            );
+            out.push('\n');
+        }
+        if !ins.errors_top.is_empty() {
+            out.push_str("  错误 Top：\n");
+            for (i, e) in ins.errors_top.iter().enumerate() {
+                out.push_str(&format!("    {}. {} ×{}\n", i + 1, e.error, e.count));
+            }
+        }
+        if !ins.recent_errors.is_empty() {
+            out.push_str("  最近失败：\n");
+            for r in &ins.recent_errors {
+                out.push_str(&format!(
+                    "    {} {} {} {}ms — {}\n",
+                    r.time, r.cmd, r.outcome, r.duration_ms, r.error
+                ));
+            }
+        }
+    }
     if !ins.suggestions.is_empty() {
         out.push_str("建议：\n");
         for (i, s) in ins.suggestions.iter().enumerate() {
@@ -11007,7 +11210,11 @@ fn cmd_insights(dir: &Path, rest: &[String]) -> Result<i32, String> {
     let log_path = crate::goallog::watchdog_log_path();
     // 兼容轮转后的 watchdog 日志：从最旧分片到当前主文件全部读入
     let wd_lines: Vec<String> = crate::events::read_all_lines(&log_path);
-    let ins = build_insights(&states, &wd_lines, now, top);
+    let mut ins = build_insights(&states, &wd_lines, now, top);
+    // 操作日志统计：goal.log 跨 `.1..N` 分片与主文件全部读入（坏行/非 JSON 行在纯函数里跳过）
+    let goal_lines = crate::events::read_all_lines(&crate::goallog::goal_log_path());
+    let obs = build_log_observability(&goal_lines, top);
+    attach_log_observability(&mut ins, obs);
     if json {
         println!("{}", serde_json::to_string_pretty(&ins).unwrap());
     } else {
@@ -11156,12 +11363,25 @@ fn log_entry_line(v: &serde_json::Value) -> String {
     let detail = s("detail").replace('\n', " ");
     let body = match ev {
         "cmd" => {
+            // 命令名：优先 sub 字段（与 cmd 同值），旧记录没有 sub 时回退到 cmd
+            let cmd_name = {
+                let sub = s("sub");
+                if sub.is_empty() { s("cmd") } else { sub }
+            };
             let mut b = format!(
                 "{} {} {}ms",
-                s("cmd"),
+                cmd_name,
                 s("outcome"),
                 v.get("duration_ms").and_then(|x| x.as_u64()).unwrap_or(0)
             );
+            // 退出码：只展示数值（JSON 数字；字符串数字也兼容），缺失或非数字不显示
+            let exit_code = v.get("exit_code").and_then(|x| {
+                x.as_i64()
+                    .or_else(|| x.as_str().and_then(|t| t.trim().parse::<i64>().ok()))
+            });
+            if let Some(code) = exit_code {
+                b.push_str(&format!(" exit={code}"));
+            }
             let g = s("goal_id");
             if !g.is_empty() {
                 b.push_str(&format!(" goal={g}"));
@@ -11197,14 +11417,33 @@ fn log_entry_line(v: &serde_json::Value) -> String {
             b
         }
         "validate" => {
+            let outcome = s("outcome");
+            // validate 的 timeout 是可读的「超时」；其余 outcome 原样展示（passed/failed）
+            let outcome_disp = if outcome == "timeout" {
+                "timeout（超时）"
+            } else {
+                outcome
+            };
             let mut b = format!(
                 "{} {}ms cmd=[{}]",
-                s("outcome"),
+                outcome_disp,
                 v.get("duration_ms").and_then(|x| x.as_u64()).unwrap_or(0),
                 s("cmd")
             );
             if !detail.is_empty() {
                 b.push_str(&format!(" — {detail}"));
+            }
+            let g = s("goal_id");
+            if !g.is_empty() {
+                b.push_str(&format!(" goal={g}"));
+            }
+            let sid = s("session_id");
+            if !sid.is_empty() {
+                b.push_str(&format!(" session={sid}"));
+            }
+            let c = s("cursor");
+            if !c.is_empty() {
+                b.push_str(&format!(" cursor={c}"));
             }
             b
         }
@@ -11267,6 +11506,164 @@ fn log_entry_line(v: &serde_json::Value) -> String {
     format!("{time} [{ev} {role}] {body}")
 }
 
+/// 相对时长（如 `10m` / `2h` / `1d` / `30s`）：解析成秒数；不是相对时长返回 None。
+fn parse_relative_duration(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    let (num, unit) = s.split_at(s.len().saturating_sub(1));
+    if num.is_empty() || !num.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let n: i64 = num.parse().ok()?;
+    let mult = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86400,
+        _ => return None,
+    };
+    Some(n * mult)
+}
+
+/// 解析 `logs` 的时间过滤参数：epoch 秒 / `YYYY-MM-DD`（本地时区；作为 --until 时取当天 23:59:59，
+/// 否则取 00:00:00）/ `YYYY-MM-DD HH:MM[:SS]`（也接受 `T` 分隔）/ 相对时长（`10m`、`2h`、`1d`，
+/// 相对 `now` 往前推）。解析失败返回面向用户的错误。
+fn parse_time_arg(raw: &str, now: i64, end_of_day: bool) -> Result<i64, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("时间参数不能为空".into());
+    }
+    if s.chars().all(|c| c.is_ascii_digit()) {
+        return s
+            .parse::<i64>()
+            .map_err(|_| format!("时间参数无法解析：{raw}"));
+    }
+    if let Some(secs) = parse_relative_duration(s) {
+        return Ok(now - secs);
+    }
+    let err = || {
+        format!(
+            "时间参数无法解析：{raw}（支持 epoch 秒、YYYY-MM-DD、YYYY-MM-DD HH:MM[:SS]、10m/2h/1d）"
+        )
+    };
+    let (date_part, time_part) = match s.split_once(|c| c == ' ' || c == 'T') {
+        Some((d, t)) => (d, Some(t.trim())),
+        None => (s, None),
+    };
+    let mut dp = date_part.split('-');
+    let (Some(y), Some(mo), Some(d), None) = (dp.next(), dp.next(), dp.next(), dp.next()) else {
+        return Err(err());
+    };
+    if y.len() != 4 || mo.len() != 2 || d.len() != 2 {
+        return Err(err());
+    }
+    let (Ok(year), Ok(month), Ok(day)) = (y.parse::<i32>(), mo.parse::<u32>(), d.parse::<u32>())
+    else {
+        return Err(err());
+    };
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return Err(err());
+    }
+    let (hh, mm, ss) = match time_part {
+        None => {
+            if end_of_day {
+                (23, 59, 59)
+            } else {
+                (0, 0, 0)
+            }
+        }
+        Some(tp) => {
+            let mut it = tp.split(':');
+            let (Some(h), Some(mi), ss_opt, None) = (it.next(), it.next(), it.next(), it.next())
+            else {
+                return Err(err());
+            };
+            if h.is_empty() || h.len() > 2 || mi.len() != 2 || ss_opt.is_some_and(|x| x.len() != 2)
+            {
+                return Err(err());
+            }
+            let Ok(hh) = h.parse::<u32>() else {
+                return Err(err());
+            };
+            let Ok(mm) = mi.parse::<u32>() else {
+                return Err(err());
+            };
+            let ss = match ss_opt {
+                Some(x) => x.parse::<u32>().map_err(|_| err())?,
+                None => 0,
+            };
+            if hh > 23 || mm > 59 || ss > 59 {
+                return Err(err());
+            }
+            (hh as i32, mm as i32, ss as i32)
+        }
+    };
+    // 用 libc mktime 按本地时区换算成 epoch（与 fmt_time 的 localtime_r 对称）
+    mktime_local(year, month as i32, day as i32, hh, mm, ss).ok_or_else(err)
+}
+
+/// 本地时间 → epoch 秒（libc mktime；tm_isdst=-1 让 libc 自动判断夏令时）。
+fn mktime_local(year: i32, month: i32, day: i32, hour: i32, min: i32, sec: i32) -> Option<i64> {
+    let mut tm: crate::util::libc_tm = unsafe { std::mem::zeroed() };
+    tm.tm_year = year - 1900;
+    tm.tm_mon = month - 1;
+    tm.tm_mday = day;
+    tm.tm_hour = hour;
+    tm.tm_min = min;
+    tm.tm_sec = sec;
+    tm.tm_isdst = -1;
+    let t = unsafe { crate::util::mktime(&mut tm) };
+    if t == -1 { None } else { Some(t as i64) }
+}
+
+/// 把 events.log 的 JSON 对象格式化为可读单行摘要（`logs --events` 用）。
+fn event_log_entry_line(v: &serde_json::Value) -> String {
+    let ts = v.get("ts").and_then(|x| x.as_i64()).unwrap_or(0);
+    let time = v
+        .get("time")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| crate::util::fmt_time(ts));
+    let role = v.get("role").and_then(|x| x.as_str()).unwrap_or("?");
+    let ev = v.get("event").and_then(|x| x.as_str()).unwrap_or("?");
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("");
+    let mut body = String::new();
+    let sess = s("session");
+    if !sess.is_empty() {
+        body.push_str(&format!("session={sess} "));
+    }
+    let detail = s("detail").replace('\n', " ");
+    if !detail.is_empty() {
+        body.push_str(&detail);
+    }
+    // 额外结构化字段（如 attached/mode/dir/result 等）按 key=value 追加
+    let known = [
+        "ts",
+        "time",
+        "pid",
+        "ppid",
+        "role",
+        "caller_session",
+        "argv",
+        "event",
+        "session",
+        "detail",
+    ];
+    if let Some(obj) = v.as_object() {
+        for (k, val) in obj {
+            if known.contains(&k.as_str()) {
+                continue;
+            }
+            let vs = match val {
+                serde_json::Value::String(x) => x.clone(),
+                other => other.to_string(),
+            };
+            body.push_str(&format!(" {k}={vs}"));
+        }
+    }
+    format!("{time} [{ev} {role}] {}", body.trim())
+}
+
 const LOGS_USAGE: &str = "\
 用法：vibe-goal logs [选项]
 
@@ -11277,15 +11674,29 @@ const LOGS_USAGE: &str = "\
   --tail N             只显示最近 N 条（0 = 全部；默认 50）
   --all                不按当前项目过滤（显示所有项目）
   --event <名称>       按事件类型过滤（cmd/history/validate/hook/watchdog/archive，逗号可多选）
+  --outcome <结果>     按结果过滤（ok/err/passed/failed/timeout，逗号可多选）
   --goal <GOAL_ID>     按 goal ID 过滤
   --session <会话>     按 session_id / tmux 会话名过滤
   --cmd <子命令>       只看 cmd 事件里指定子命令（如 start、finish）
+  --grep <关键词>      按关键词过滤（不区分大小写，匹配 detail/error/argv 等字符串字段）
+  --since <时间>       只看该时间之后的记录（epoch 秒 / YYYY-MM-DD / YYYY-MM-DD HH:MM[:SS] / 10m、2h、1d）
+  --until <时间>       只看该时间之前的记录（同上；YYYY-MM-DD 截止到当天 23:59:59）
   --json               输出原始 JSON 行（不做可读格式化）
+  --events             查看 events.log（与 vibe-anchor 共享的会话级事件，含轮转分片）
   --watchdog           查看 goal-watchdog.log 文本（含轮转分片 .1..N）
-  --stats [--json]     查看各日志/归档的磁盘占用与 [logging] 上限
+  --summary [--json]   汇总匹配的日志：各事件次数、cmd 成功率与耗时、错误 Top、时间范围
+  --stats [--json]     查看各日志/归档的磁盘占用与 [logging] 上限（含 stats_extra）
   --prune [--all]      立即清理归档（当前项目；加 --all 则所有项目），打印释放量
   --dir <路径>         指定项目目录（默认当前目录）
   -h, --help           显示本帮助
+
+可读输出字段（非 --json 时）：
+  cmd 行：     <时间> [cmd <角色>] <sub（与 cmd 同值；旧记录无 sub 时回退 cmd）> <outcome> <耗时>ms
+               [exit=<退出码>] [goal=<GOAL_ID>] [session=<会话>] [错误：<error>] [argv=[<脱敏参数>]]
+               —— exit_code 仅数值（或数字字符串）时显示为 exit=N；JSON 里同时有 cmd 与 sub。
+  validate 行：<时间> [validate <角色>] <outcome（timeout 显示为 timeout（超时））> <耗时>ms
+               cmd=[<命令>] [— <summary>] [goal=<GOAL_ID>] [session=<会话>] [cursor=<任务>]
+               —— JSON 里的 goal_id/session_id/cursor 由当前上下文或 goal state 填充，取不到留空。
 
 配置：~/.config/vibe-anchor/config.toml 的 [logging] 段（goal_log_mb/goal_log_keep、
 events_log_mb/events_log_keep、watchdog_log_mb/watchdog_log_keep、archive_keep、
@@ -11298,11 +11709,24 @@ fn cmd_logs(dir: &Path, rest: &[String]) -> Result<i32, String> {
         return Ok(0);
     }
     // 参数白名单校验（未知参数直接报错，避免拼错时静默忽略）
-    let value_flags = ["--tail", "--event", "--goal", "--session", "--cmd", "--dir"];
+    let value_flags = [
+        "--tail",
+        "--event",
+        "--outcome",
+        "--goal",
+        "--session",
+        "--cmd",
+        "--grep",
+        "--since",
+        "--until",
+        "--dir",
+    ];
     let bool_flags = [
         "--all",
         "--json",
         "--watchdog",
+        "--events",
+        "--summary",
         "--stats",
         "--prune",
         "--help",
@@ -11334,6 +11758,8 @@ fn cmd_logs(dir: &Path, rest: &[String]) -> Result<i32, String> {
     let all = rest.iter().any(|a| a == "--all");
     let json = rest.iter().any(|a| a == "--json");
     let watchdog = rest.iter().any(|a| a == "--watchdog");
+    let show_events = rest.iter().any(|a| a == "--events");
+    let summary = rest.iter().any(|a| a == "--summary");
     let stats = rest.iter().any(|a| a == "--stats");
     let prune = rest.iter().any(|a| a == "--prune");
     let tail: usize = match arg_value(rest, "--tail") {
@@ -11342,6 +11768,20 @@ fn cmd_logs(dir: &Path, rest: &[String]) -> Result<i32, String> {
             .map_err(|_| format!("--tail 需要非负整数：{v}"))?,
         None => 50,
     };
+    let now = crate::util::now_secs();
+    let since: Option<i64> = match arg_value(rest, "--since") {
+        Some(v) => Some(parse_time_arg(&v, now, false).map_err(|e| format!("--since {e}"))?),
+        None => None,
+    };
+    let until: Option<i64> = match arg_value(rest, "--until") {
+        Some(v) => Some(parse_time_arg(&v, now, true).map_err(|e| format!("--until {e}"))?),
+        None => None,
+    };
+    if let (Some(a), Some(b)) = (since, until)
+        && a > b
+    {
+        return Err(format!("时间窗口无效：--since {a} 大于 --until {b}"));
+    }
     let base_dir = match arg_value(rest, "--dir") {
         Some(d) => PathBuf::from(d),
         None => dir.to_path_buf(),
@@ -11356,9 +11796,97 @@ fn cmd_logs(dir: &Path, rest: &[String]) -> Result<i32, String> {
         return cmd_logs_stats(&project, all, json);
     }
     let events_filter = arg_values_all(rest, "--event");
+    let outcomes_filter = arg_values_all(rest, "--outcome");
     let goals = arg_values_all(rest, "--goal");
     let sessions = arg_values_all(rest, "--session");
     let cmds = arg_values_all(rest, "--cmd");
+    let greps = arg_values_all(rest, "--grep");
+    let ts_in_window = |ts: i64| -> bool {
+        if ts <= 0 {
+            // 缺 ts / 非数字的旧记录：只在没设时间窗口时保留
+            return since.is_none() && until.is_none();
+        }
+        since.is_none_or(|a| ts >= a) && until.is_none_or(|b| ts <= b)
+    };
+    // 递归收集 JSON 值里所有字符串（含嵌套对象/数组），供 --grep 做不区分大小写子串匹配
+    fn json_has_str(v: &serde_json::Value, needle_lower: &str) -> bool {
+        match v {
+            serde_json::Value::String(s) => s.to_lowercase().contains(needle_lower),
+            serde_json::Value::Array(arr) => arr.iter().any(|x| json_has_str(x, needle_lower)),
+            serde_json::Value::Object(map) => map.values().any(|x| json_has_str(x, needle_lower)),
+            _ => false,
+        }
+    }
+
+    if show_events {
+        let ev_path = crate::events::events_path();
+        let ev_files: Vec<serde_json::Value> = crate::events::log_files_old_to_new(&ev_path)
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "path": p.to_string_lossy(),
+                    "bytes": std::fs::metadata(p).map(|m| m.len()).unwrap_or(0),
+                })
+            })
+            .collect();
+        let raw = crate::events::read_all_lines(&ev_path);
+        let mut matched: Vec<(serde_json::Value, String)> = Vec::new();
+        for line in raw {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("");
+            if !events_filter.is_empty() && !events_filter.iter().any(|f| f == s("event")) {
+                continue;
+            }
+            if !sessions.is_empty() {
+                let hit = [s("session"), s("caller_session")]
+                    .iter()
+                    .any(|x| !x.is_empty() && sessions.iter().any(|f| f == x));
+                if !hit {
+                    continue;
+                }
+            }
+            if !greps.is_empty() && !greps.iter().any(|g| json_has_str(&v, &g.to_lowercase())) {
+                continue;
+            }
+            if !ts_in_window(v.get("ts").and_then(|x| x.as_i64()).unwrap_or(0)) {
+                continue;
+            }
+            matched.push((v, line));
+        }
+        let slice = if tail == 0 || matched.len() <= tail {
+            &matched[..]
+        } else {
+            &matched[matched.len() - tail..]
+        };
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "path": ev_path.to_string_lossy(),
+                    "files": ev_files,
+                    "lines": slice.iter().map(|(_, l)| l.clone()).collect::<Vec<_>>(),
+                }))
+                .unwrap()
+            );
+        } else {
+            if slice.is_empty() {
+                println!("（没有匹配的事件日志：{}）", ev_path.display());
+                return Ok(0);
+            }
+            println!(
+                "vibe-anchor 事件日志（显示最近 {} 条，共匹配 {} 条；源：{}）",
+                slice.len(),
+                matched.len(),
+                ev_path.display()
+            );
+            for (v, _) in slice {
+                println!("{}", event_log_entry_line(v));
+            }
+        }
+        return Ok(0);
+    }
 
     if watchdog {
         let wd_path = crate::goallog::watchdog_log_path();
@@ -11446,6 +11974,15 @@ fn cmd_logs(dir: &Path, rest: &[String]) -> Result<i32, String> {
                 continue;
             }
         }
+        if !outcomes_filter.is_empty() && !outcomes_filter.iter().any(|f| f == s("outcome")) {
+            continue;
+        }
+        if !ts_in_window(v.get("ts").and_then(|x| x.as_i64()).unwrap_or(0)) {
+            continue;
+        }
+        if !greps.is_empty() && !greps.iter().any(|g| json_has_str(&v, &g.to_lowercase())) {
+            continue;
+        }
         matched.push((v, line));
     }
     let slice = if tail == 0 || matched.len() <= tail {
@@ -11453,6 +11990,9 @@ fn cmd_logs(dir: &Path, rest: &[String]) -> Result<i32, String> {
     } else {
         &matched[matched.len() - tail..]
     };
+    if summary {
+        return cmd_logs_summary(slice, matched.len(), &project, all, json);
+    }
     if json {
         for (_, line) in slice {
             println!("{line}");
@@ -11476,6 +12016,185 @@ fn cmd_logs(dir: &Path, rest: &[String]) -> Result<i32, String> {
     );
     for (v, _) in slice {
         println!("{}", log_entry_line(v));
+    }
+    Ok(0)
+}
+
+/// 从已匹配的 goal.log 记录构建 `logs --summary` 的统计结果（纯函数，便于单测）。
+/// 返回的 JSON 字段：by_event、by_outcome（cmd 事件）、commands、errors_top、total_lines、
+/// 以及 earliest_ts / latest_ts 与结构化错误文本计数。
+fn build_logs_summary(matched: &[(serde_json::Value, String)]) -> serde_json::Value {
+    use std::collections::BTreeMap;
+    let mut by_event: BTreeMap<String, usize> = BTreeMap::new();
+    let mut cmd_by_outcome: BTreeMap<String, usize> = BTreeMap::new();
+    // cmd 子命令 → (次数, 总耗时, 最大耗时)
+    let mut per_cmd: BTreeMap<String, (usize, u64, u64)> = BTreeMap::new();
+    let mut errors: BTreeMap<String, usize> = BTreeMap::new();
+    let mut earliest = i64::MAX;
+    let mut latest = i64::MIN;
+    for (v, _) in matched {
+        let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("");
+        let ev = s("event");
+        *by_event.entry(ev.to_string()).or_insert(0) += 1;
+        if let Some(ts) = v.get("ts").and_then(|x| x.as_i64())
+            && ts > 0
+        {
+            earliest = earliest.min(ts);
+            latest = latest.max(ts);
+        }
+        let outcome = s("outcome");
+        if ev == "cmd" {
+            if !outcome.is_empty() {
+                *cmd_by_outcome.entry(outcome.to_string()).or_insert(0) += 1;
+            }
+            let c = s("cmd");
+            let d = v.get("duration_ms").and_then(|x| x.as_u64()).unwrap_or(0);
+            let e = per_cmd.entry(c.to_string()).or_insert((0, 0, 0));
+            e.0 += 1;
+            e.1 = e.1.saturating_add(d);
+            e.2 = e.2.max(d);
+        }
+        let err = s("error");
+        if !err.is_empty() {
+            *errors.entry(err.to_string()).or_insert(0) += 1;
+        }
+    }
+    let mut commands: Vec<serde_json::Value> = per_cmd
+        .iter()
+        .map(|(cmd, (n, sum, max))| {
+            serde_json::json!({
+                "cmd": cmd,
+                "count": n,
+                "avg_duration_ms": if *n > 0 { *sum as f64 / *n as f64 } else { 0.0 },
+                "max_duration_ms": max,
+            })
+        })
+        .collect();
+    commands.sort_by(|a, b| {
+        b["count"]
+            .as_u64()
+            .cmp(&a["count"].as_u64())
+            .then_with(|| a["cmd"].as_str().cmp(&b["cmd"].as_str()))
+    });
+    let mut err_pairs: Vec<(String, usize)> = errors.into_iter().collect();
+    err_pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    err_pairs.truncate(10);
+    // 平均耗时取全 cmd 事件的平均（按 duration_ms，缺省 0）
+    let (err_total, err_sum, err_max) = matched
+        .iter()
+        .filter(|(v, _)| {
+            v.get("error")
+                .and_then(|x| x.as_str())
+                .is_some_and(|x| !x.is_empty())
+        })
+        .fold((0usize, 0u64, 0u64), |(n, sum, max), (v, _)| {
+            let d = v.get("duration_ms").and_then(|x| x.as_u64()).unwrap_or(0);
+            (n + 1, sum.saturating_add(d), max.max(d))
+        });
+    let _ = (err_total, err_sum, err_max);
+    serde_json::json!({
+        "total_lines": matched.len(),
+        "by_event": by_event,
+        "by_outcome": cmd_by_outcome,
+        "commands": commands,
+        "errors_top": err_pairs.iter().map(|(e, n)| serde_json::json!({"error": e, "count": n})).collect::<Vec<_>>(),
+        "earliest_ts": if earliest == i64::MAX { serde_json::Value::Null } else { serde_json::json!(earliest) },
+        "latest_ts": if latest == i64::MIN { serde_json::Value::Null } else { serde_json::json!(latest) },
+        "earliest_time": if earliest == i64::MAX { String::new() } else { crate::util::fmt_time(earliest) },
+        "latest_time": if latest == i64::MIN { String::new() } else { crate::util::fmt_time(latest) },
+    })
+}
+
+/// `logs --summary [--json]`：对与 `logs` 相同的过滤结果做聚合统计。
+fn cmd_logs_summary(
+    matched: &[(serde_json::Value, String)],
+    matched_total: usize,
+    project: &Path,
+    all: bool,
+    json: bool,
+) -> Result<i32, String> {
+    let sm = build_logs_summary(matched);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&sm).unwrap());
+        return Ok(0);
+    }
+    let scope = if all {
+        "全部项目".to_string()
+    } else {
+        format!("项目 {}", project.display())
+    };
+    if matched.is_empty() {
+        println!("vibe-goal 日志汇总（{scope}）：没有匹配的日志（0 条）");
+        return Ok(0);
+    }
+    println!(
+        "vibe-goal 日志汇总（{scope}；共匹配 {} 条{}；源：{}）",
+        matched.len(),
+        if matched_total > matched.len() {
+            format!(
+                "，过滤后共 {matched_total} 条、按 --tail 取最近 {} 条",
+                matched.len()
+            )
+        } else {
+            String::new()
+        },
+        crate::goallog::goal_log_path().display()
+    );
+    if let Some(be) = sm["by_event"].as_object() {
+        let parts: Vec<String> = be.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        println!("  事件分布：{}", parts.join("  "));
+    }
+    let cmd_total: usize = sm["by_outcome"]
+        .as_object()
+        .map(|o| o.values().filter_map(|v| v.as_u64()).sum::<u64>() as usize)
+        .unwrap_or(0);
+    if cmd_total > 0 {
+        let ok = sm["by_outcome"]["ok"].as_u64().unwrap_or(0) as f64;
+        let rate = ok / cmd_total as f64 * 100.0;
+        let parts: Vec<String> = sm["by_outcome"]
+            .as_object()
+            .map(|o| o.iter().map(|(k, v)| format!("{k}={v}")).collect())
+            .unwrap_or_default();
+        println!("  cmd 结果：{}（成功率 {:.1}%）", parts.join("  "), rate);
+        let cmds: Vec<String> = sm["commands"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|c| {
+                        format!(
+                            "{}×{}（avg {:.1}ms / max {}ms）",
+                            c["cmd"].as_str().unwrap_or(""),
+                            c["count"].as_u64().unwrap_or(0),
+                            c["avg_duration_ms"].as_f64().unwrap_or(0.0),
+                            c["max_duration_ms"].as_u64().unwrap_or(0)
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !cmds.is_empty() {
+            println!("  cmd 耗时：{}", cmds.join("；"));
+        }
+    }
+    if let Some(errs) = sm["errors_top"].as_array()
+        && !errs.is_empty()
+    {
+        println!("  错误 Top：");
+        for (i, e) in errs.iter().enumerate() {
+            println!(
+                "    {}. {} ×{}",
+                i + 1,
+                e["error"].as_str().unwrap_or(""),
+                e["count"].as_u64().unwrap_or(0)
+            );
+        }
+    }
+    if !sm["earliest_ts"].is_null() {
+        println!(
+            "  时间范围：{} → {}",
+            sm["earliest_time"].as_str().unwrap_or(""),
+            sm["latest_time"].as_str().unwrap_or("")
+        );
     }
     Ok(0)
 }
@@ -11607,12 +12326,48 @@ fn cmd_logs_stats(project: &Path, all: bool, json: bool) -> Result<i32, String> 
             .map(|(p, b)| serde_json::json!({"path": p.to_string_lossy(), "bytes": b}))
             .collect()
     };
+    // stats_extra：goal.log 事件计数、最近写入 ts、总上限占用率、归档最近 mtime
+    let mut goal_event_counts: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    let mut last_write_ts: i64 = 0;
+    for line in crate::events::read_all_lines(&goal_path) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+            if let Some(ev) = v.get("event").and_then(|x| x.as_str()) {
+                *goal_event_counts.entry(ev.to_string()).or_insert(0) += 1;
+            }
+            if let Some(ts) = v.get("ts").and_then(|x| x.as_i64()) {
+                last_write_ts = last_write_ts.max(ts);
+            }
+        }
+    }
+    let cap_usage_pct: f64 = if lg.max_total_mb == 0 || lg.max_total_bytes() == 0 {
+        0.0
+    } else {
+        (goal_bytes + wd_bytes) as f64 / lg.max_total_bytes() as f64 * 100.0
+    };
+    let archive_last_mtime: u64 = dirs
+        .iter()
+        .flat_map(|pd| archive_dirs_for_project(pd))
+        .flat_map(|ad| std::fs::read_dir(&ad).into_iter().flatten().flatten())
+        .filter_map(|e| e.metadata().ok().and_then(|m| m.modified().ok()))
+        .filter_map(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .max()
+        .unwrap_or(0);
+    let stats_extra = serde_json::json!({
+        "goal_event_counts": goal_event_counts,
+        "last_write_ts": last_write_ts,
+        "last_write_time": if last_write_ts > 0 { crate::util::fmt_time(last_write_ts) } else { String::new() },
+        "cap_usage_pct": cap_usage_pct,
+        "archive_last_mtime": archive_last_mtime,
+    });
     if json {
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "logging": lg,
-                "skills_note": "limit fields in MiB; 0 means disabled",
+                "units_note": "limit fields in MiB; 0 means disabled",
+                "stats_extra": stats_extra,
                 "goal_log": {
                     "path": goal_path.to_string_lossy(),
                     "total_bytes": goal_bytes,
@@ -11735,6 +12490,64 @@ fn cmd_logs_stats(project: &Path, all: bool, json: bool) -> Result<i32, String> 
             pd.display(),
             n,
             fmt_bytes_human(*b)
+        );
+    }
+    let ev_txt: Vec<String> = goal_event_counts
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    if lg.max_total_mb != 0 {
+        println!(
+            "  汇总：goal.log 事件 {}；最近写入 {}；总上限占用 {:.1}%；归档最近写入 {}",
+            if ev_txt.is_empty() {
+                "0 条".to_string()
+            } else {
+                ev_txt.join("  ")
+            },
+            if stats_extra["last_write_time"]
+                .as_str()
+                .unwrap_or("")
+                .is_empty()
+            {
+                "-".to_string()
+            } else {
+                stats_extra["last_write_time"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string()
+            },
+            cap_usage_pct,
+            if archive_last_mtime > 0 {
+                crate::util::fmt_time(archive_last_mtime as i64)
+            } else {
+                "-".to_string()
+            }
+        );
+    } else {
+        println!(
+            "  汇总：goal.log 事件 {}；最近写入 {}；总上限未启用；归档最近写入 {}",
+            if ev_txt.is_empty() {
+                "0 条".to_string()
+            } else {
+                ev_txt.join("  ")
+            },
+            if stats_extra["last_write_time"]
+                .as_str()
+                .unwrap_or("")
+                .is_empty()
+            {
+                "-".to_string()
+            } else {
+                stats_extra["last_write_time"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string()
+            },
+            if archive_last_mtime > 0 {
+                crate::util::fmt_time(archive_last_mtime as i64)
+            } else {
+                "-".to_string()
+            }
         );
     }
     Ok(0)
@@ -12472,6 +13285,26 @@ pub(crate) fn run_validate_with_timeout(
     let summary = match &res {
         Ok(s) | Err(s) => s.chars().take(400).collect::<String>(),
     };
+    // 上下文：goal_id / session_id / cursor 取当前上下文或 goal state，取不到留空不报错
+    let sid = current_session_id();
+    let ctx_dir = crate::goallog::ctx_dir();
+    let st_for_ctx = if ctx_dir.is_empty() {
+        None
+    } else {
+        load_state_for(Path::new(&ctx_dir), &sid).or_else(|| load_state_for(dir, &sid))
+    };
+    let (goal_id, session_id, cursor) = match st_for_ctx {
+        Some(st) => (
+            st.goal_id,
+            if st.session_id.is_empty() {
+                sid
+            } else {
+                st.session_id
+            },
+            st.cursor,
+        ),
+        None => (String::new(), sid, String::new()),
+    };
     crate::goallog::log(
         "validate",
         &summary,
@@ -12481,6 +13314,9 @@ pub(crate) fn run_validate_with_timeout(
             "outcome": outcome,
             "duration_ms": duration_ms,
             "summary": summary,
+            "goal_id": goal_id,
+            "session_id": session_id,
+            "cursor": cursor,
         }),
     );
     res
@@ -13005,7 +13841,7 @@ fn session_start_context_env(input: &HookInput, env_dir: &str) -> Result<Option<
 
 const SLASH_COMMAND: &str = r#"---
 description: "vibe-goal goal：目标拆解 + 预算(turns/tokens/分钟) + 证据验收 + Stop hook 自动续跑（默认轻量提示 + auto-compact 窗口 + 省 token 规则）"
-argument-hint: "<目标描述>（直接全自动）| plan <目标> | start [--turns N] [--tokens N] [--minutes N] | status | current | evidence <说明> [--criterion N] | finish [--note 说明] | phase [list|next [--all]|note|skip|reset] | review [--note 结论] | retro | verify [--task Tx] | audit | insights | logs [--tail N] [--all] [--event E] [--watchdog] [--stats] [--prune [--all]] [--json] | achieve | block <原因> | pause | resume | extend ... | abandon [原因] | clear | help"
+argument-hint: "<目标描述>（直接全自动）| plan <目标> | start [--turns N] [--tokens N] [--minutes N] | status | current | evidence <说明> [--criterion N] | finish [--note 说明] | phase [list|next [--all]|note|skip|reset] | review [--note 结论] | retro | verify [--task Tx] | audit | insights | logs [--tail N] [--all] [--event E] [--outcome O] [--grep K] [--since T] [--until T] [--events] [--summary] [--watchdog] [--stats] [--prune [--all]] [--json] | achieve | block <原因> | pause | resume | extend ... | abandon [原因] | clear | help"
 allowed-tools: ["Bash(vibe-goal:*)", "Read", "Glob", "Grep", "Bash(git:*)", "Bash(ls:*)", "Bash(cat:*)", "Bash(cargo:*)", "Bash(npm:*)", "Bash(python3:*)"]
 ---
 
@@ -13034,7 +13870,7 @@ allowed-tools: ["Bash(vibe-goal:*)", "Read", "Glob", "Grep", "Bash(git:*)", "Bas
 - **verify [--task Tx]**：运行 `vibe-goal verify` 做验收自检（阶段/证据/validate/审查产物/strict），逐项 PASS/FAIL 不改状态；有 FAIL 先修再 achieve。
 - **audit [--json]**：运行 `vibe-goal audit` 看运行审计（预算利用率/证据/validate 失败/rotate/auto vs 人工），写 `.vibe-anchor/goal/sessions/<session_id>/audit.json`。
 - **insights [--json] [--top N]**：运行 `vibe-goal insights` 看机器级分析（全部 goal 的 token 排行/nudge·rotate 热点/证据膨胀/停滞/建议）。
-- **logs [--tail N] [--all] [--event E] [--goal ID] [--session ID] [--cmd CMD] [--json] [--watchdog] [--stats [--json] [--all]] [--prune [--all] [--json]] [--dir D]**：运行 `vibe-goal logs ...` 查看操作/运行日志（goal.log 合并轮转分片，默认最近 50 条）、watchdog 日志（`--watchdog`）、日志占用与上限（`--stats`）、清理历史归档（`--prune`）；轮转与上限配置见 `~/.config/vibe-anchor/config.toml` 的 `[logging]`。
+- **logs [--tail N] [--all] [--event E] [--outcome O] [--goal ID] [--session ID] [--cmd CMD] [--grep K] [--since T] [--until T] [--json] [--events] [--summary [--json]] [--watchdog] [--stats [--json] [--all]] [--prune [--all] [--json]] [--dir D]**：运行 `vibe-goal logs ...` 查看操作/运行日志（goal.log 合并轮转分片，默认最近 50 条；支持 `--outcome` 结果过滤、`--grep` 关键词、`--since`/`--until` 时间窗口、`--summary` 聚合统计）、共享 events.log（`--events`）、watchdog 日志（`--watchdog`）、日志占用与上限（`--stats`）、清理历史归档（`--prune`）；轮转与上限配置见 `~/.config/vibe-anchor/config.toml` 的 `[logging]`。
 - **achieve**：运行 `vibe-goal achieve`（每条标准都要有证据，validate 必须**连续通过** min_validate_rounds 轮（默认 2 轮，不是跑一次就行），有阶段的任务还需阶段全部通过且 review 产物不过期）。等价更省事：全部证据齐后直接 **`vibe-goal finish`**。
 - **block <原因>**：运行 `vibe-goal block "<原因>"`。
 - **extend ...**：运行 `vibe-goal extend ...`。
@@ -13372,12 +14208,14 @@ fn help_text() -> &'static str {
   /vibe-goal retro [--print]    生成复盘 sessions/<session_id>/retro.md（做了什么/卡在哪/下次如何避免/方法论是否有效）
   /vibe-goal verify [--task Tx] 一次性验收自检（阶段/证据/validate/审查产物/strict），逐项 PASS/FAIL，不改状态
   /vibe-goal audit [--json]     运行审计（预算利用率/证据/validate 失败/rotate/auto vs 人工），写 sessions/<session_id>/audit.json
-  /vibe-goal insights [--json] [--top N]  机器级分析：聚合本机全部 goal state + watchdog 日志（token 排行/nudge·rotate 热点/证据膨胀/停滞 goal/建议）
-  /vibe-goal logs [--tail N] [--all] [--event E] [--goal ID] [--session ID] [--cmd CMD] [--json]
+  /vibe-goal insights [--json] [--top N]  机器级分析：聚合本机全部 goal state + watchdog 日志 + goal.log 操作统计（token 排行/nudge·rotate 热点/证据膨胀/停滞 goal/操作日志统计段/建议）
+  /vibe-goal logs [--tail N] [--all] [--event E] [--outcome O] [--goal ID] [--session ID] [--cmd CMD]
+                  [--grep K] [--since T] [--until T] [--json] [--events] [--summary [--json]]
                   [--watchdog] [--stats [--json] [--all]] [--prune [--all] [--json]] [--dir D]
-                                 查看操作/运行日志（goal.log，默认最近 50 条并合并轮转分片）、 watchdog 文本日志
-                                 （--watchdog）、日志占用与上限（--stats）、清理历史 archive（--prune；每目录保留
-                                 archive_keep 份且 ≤archive_max_mb，至少保留最新 1 份）。配置见下方「日志与轮转」。
+                                 查看操作/运行日志（goal.log，默认最近 50 条并合并轮转分片）、 共享会话事件
+                                 （--events）、watchdog 文本日志（--watchdog）、日志汇总统计（--summary）、日志占用
+                                 与上限（--stats）、清理历史 archive（--prune；每目录保留 archive_keep 份且
+                                 ≤archive_max_mb，至少保留最新 1 份）。配置见下方「日志与轮转」。
   /vibe-goal watchdog [--loop] [--auto] [--all]  兜底驱动：默认只处理当前项目；--all 扫描所有项目（仅 timer 兜底用）
   /vibe-goal report [--print]   生成/打印交付报告（.vibe-anchor/goal/sessions/<session_id>/report.md）
   /vibe-goal help               本说明
@@ -13394,7 +14232,8 @@ fn help_text() -> &'static str {
   vibe-goal start --turns 100 --tokens 5000000 --minutes 240
   vibe-goal status | current | evidence ... | finish | achieve | block ... | pause | resume | extend ... | abandon | clear
   vibe-goal phase list|next|note|skip|reset | review | retro | verify | audit | insights [--json] [--top N]
-  vibe-goal logs [--tail N] [--all] [--event E] [--goal ID] [--session ID] [--cmd CMD] [--json]
+  vibe-goal logs [--tail N] [--all] [--event E] [--outcome O] [--goal ID] [--session ID] [--cmd CMD]
+      [--grep K] [--since T] [--until T] [--events] [--summary [--json]] [--json]
       [--watchdog] [--stats [--json] [--all]] [--prune [--all] [--json]] [--dir D]
   vibe-goal hook          （Stop hook 入口，由 Claude Code 调用）
   vibe-goal install       （安装 /vibe-goal 斜线命令 + Stop hook 到 ~/.claude）
@@ -13434,9 +14273,13 @@ fn help_text() -> &'static str {
   `~/.local/state/vibe-goal/goal.log`（JSON Lines：cmd/history/validate/hook/watchdog/archive）、
   `~/.local/state/vibe-goal/goal-watchdog.log`（watchdog 文本行）、`~/.local/state/vibe-anchor/events.log`
   （共享事件：goal.human-detach/goal.rotate/session.rebuild_kill）。`logs` 读 goal.log 并合并轮转分片，
-  支持 `--tail N`（默认 50，0=全部）、`--all`（全部项目）、`--event/--goal/--session/--cmd` 过滤、`--json`、
-  `--watchdog`、`--stats [--json]`（占用与上限）、`--prune [--all] [--json]`（立即按保留规则清理历史 archive）、`--dir D`；
-  `insights` 同样合并读取 watchdog 分片。轮转与磁盘上限配置在 `~/.config/vibe-anchor/config.toml` 的 `[logging]`
+  支持 `--tail N`（默认 50，0=全部）、`--all`（全部项目）、`--event/--outcome/--goal/--session/--cmd/--grep` 过滤、
+  `--since/--until` 时间窗口（epoch/YYYY-MM-DD/10m·2h·1d）、`--json`、`--events`（共享 events.log 含分片）、
+  `--summary [--json]`（事件分布/cmd 成功率与耗时/错误 Top/时间范围）、`--watchdog`、`--stats [--json]`（占用与上限，
+  含 `units_note` 与 `stats_extra`）、`--prune [--all] [--json]`（立即按保留规则清理历史 archive）、`--dir D`；
+  `insights` 同样合并读取 watchdog 分片，并读整个 goal.log 输出「操作日志统计（goal.log）」段（`log_events`/`cmd_outcomes`/
+  `cmd_success_rate`/`slowest_cmds`/`errors_top`/`recent_errors`）。cmd 记录带 `sub`/`exit_code`、validate 记录带
+  `goal_id`/`session_id`/`cursor`。轮转与磁盘上限配置在 `~/.config/vibe-anchor/config.toml` 的 `[logging]`
   （`VIBE_ANCHOR_CONFIG` 可覆盖路径；缺省兼容默认值）：`goal_log_mb=10`、`goal_log_keep=3`、`events_log_mb=10`、
   `events_log_keep=3`、`watchdog_log_mb=10`、`watchdog_log_keep=3`、`archive_keep=3`、`archive_max_mb=256`、
   `max_total_mb=80`。每类行式日志写前按大小轮转（≥阈值即 `.1..keep` 后移、最旧分片丢弃；mb=0 不按大小轮转，
@@ -13692,6 +14535,8 @@ fn log_cmd_and_run(
     let argv = crate::events::sanitize_argv(args).join(" ");
     let mut extra = serde_json::json!({
         "cmd": sub,
+        // sub 与 cmd 同值：显式标出命令名（旧记录可能没有 sub，logs 输出兼容回退到 cmd）
+        "sub": sub,
         "outcome": outcome,
         "duration_ms": duration_ms,
         "dir": dir.to_string_lossy(),
@@ -21856,7 +22701,7 @@ mod tests {
         let line = |v: serde_json::Value| serde_json::to_string(&v).unwrap();
         let l1 = line(serde_json::json!({
             "ts": 1700000001, "time": "2023-11-14 22:13:21", "role": "claude",
-            "event": "cmd", "cmd": "plan", "outcome": "ok", "duration_ms": 12,
+            "event": "cmd", "cmd": "plan", "sub": "plan", "outcome": "ok", "duration_ms": 12,
             "dir": pa, "goal_id": "g-1", "session_id": "s1",
             "argv_sanitized": "plan mission", "exit_code": 0
         }));
@@ -21957,7 +22802,7 @@ mod tests {
         assert_eq!(lines.len(), 8, "表头 + 7 条本项目记录：{out}");
         assert_eq!(
             lines[1],
-            "2023-11-14 22:13:21 [cmd claude] plan ok 12ms goal=g-1 session=s1 argv=[plan mission]",
+            "2023-11-14 22:13:21 [cmd claude] plan ok 12ms exit=0 goal=g-1 session=s1 argv=[plan mission]",
             "{out}"
         );
         assert_eq!(
@@ -21966,7 +22811,7 @@ mod tests {
         );
         assert_eq!(
             lines[3],
-            "2023-11-14 22:13:23 [validate claude] passed 42ms cmd=[cargo test] — 42 passed",
+            "2023-11-14 22:13:23 [validate claude] passed 42ms cmd=[cargo test] — 42 passed goal=g-1",
             "{out}"
         );
         assert_eq!(
@@ -22352,6 +23197,679 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// logs 时间/时长参数解析单测：epoch、相对时长、日期与带时间，以及非法值报错。
+    #[test]
+    fn logs_time_arg_parsing_unit() {
+        assert_eq!(parse_relative_duration("10m"), Some(600));
+        assert_eq!(parse_relative_duration("2h"), Some(7200));
+        assert_eq!(parse_relative_duration("1d"), Some(86400));
+        assert_eq!(parse_relative_duration("30s"), Some(30));
+        assert_eq!(parse_relative_duration("abc"), None);
+        assert_eq!(parse_relative_duration("10x"), None);
+        assert_eq!(parse_relative_duration("m"), None);
+        assert_eq!(parse_relative_duration(""), None);
+
+        let now = 1_700_000_500i64;
+        assert_eq!(
+            parse_time_arg("1700000003", now, false).unwrap(),
+            1700000003
+        );
+        assert_eq!(parse_time_arg("10m", now, false).unwrap(), now - 600);
+        assert_eq!(parse_time_arg("2h", now, true).unwrap(), now - 7200);
+        let d0 = parse_time_arg("2023-11-14", 0, false).unwrap();
+        let d1 = parse_time_arg("2023-11-14", 0, true).unwrap();
+        assert_eq!(
+            d1 - d0,
+            86399,
+            "--until 当天 23:59:59 与 00:00:00 差 86399 秒"
+        );
+        let t1 = parse_time_arg("2023-11-14 22:13:21", 0, false).unwrap();
+        assert_eq!(
+            parse_time_arg("2023-11-14T22:13:21", 0, false).unwrap(),
+            t1,
+            "T 分隔与空格分隔等价"
+        );
+        assert_eq!(
+            parse_time_arg("2023-11-14 22:13:21", 0, true).unwrap(),
+            t1,
+            "带具体时间时 end_of_day 不再补 23:59:59"
+        );
+        // 与 util::fmt_time（localtime_r）往返一致，不依赖运行机时区
+        let local = crate::util::fmt_time(1700000001);
+        assert_eq!(
+            parse_time_arg(&local, 0, false).unwrap(),
+            1700000001,
+            "本地时区按 mktime 换算应与 fmt_time 往返对齐：{local}"
+        );
+        let local_t = local.replace(' ', "T");
+        assert_eq!(
+            parse_time_arg(&local_t, 0, false).unwrap(),
+            1700000001,
+            "{local_t}"
+        );
+        for bad in [
+            "",
+            "abc",
+            "2023-13-01",
+            "2023-00-01",
+            "2023-11-32",
+            "2023-11-14 25:00",
+            "2023-1-1",
+            "2023-11-14 22:1",
+        ] {
+            assert!(
+                parse_time_arg(bad, now, false).is_err(),
+                "非法时间应报错：{bad}"
+            );
+        }
+    }
+
+    /// `event_log_entry_line` 单测：时间/事件/角色/会话/detail/额外字段可读拼接。
+    #[test]
+    fn event_log_entry_line_unit() {
+        let v = serde_json::json!({
+            "ts": 1700000001, "time": "2023-11-14 22:13:21", "role": "claude",
+            "event": "goal.human-detach", "session": "s1", "detail": "detach hook",
+            "extra_n": 3, "dir": "/tmp/x"
+        });
+        let s = event_log_entry_line(&v);
+        assert!(
+            s.starts_with("2023-11-14 22:13:21 [goal.human-detach claude] session=s1 detach hook"),
+            "{s}"
+        );
+        assert!(s.contains("dir=/tmp/x") && s.contains("extra_n=3"), "{s}");
+        let v2 = serde_json::json!({"ts": 0, "event": "e", "role": "human"});
+        let s2 = event_log_entry_line(&v2);
+        assert_eq!(s2, "- [e human] ", "{s2}");
+    }
+
+    /// `log_entry_line` 的 cmd / validate 展示闭环：
+    /// cmd 优先 sub（旧记录回退 cmd）、exit_code（数字或数字字符串）显示 `exit=N`；
+    /// validate 的 timeout 展示为 `timeout（超时）`，并追加 goal/session/cursor。
+    #[test]
+    fn log_entry_line_cmd_sub_exit_and_validate_timeout_unit() {
+        // 1) cmd：有 sub 且 exit_code=0
+        let v = serde_json::json!({
+            "ts": 1700000001, "time": "2023-11-14 22:13:21", "role": "claude",
+            "event": "cmd", "cmd": "plan", "sub": "plan", "outcome": "ok",
+            "duration_ms": 12, "exit_code": 0,
+            "dir": "/p", "goal_id": "g-1", "session_id": "s1",
+            "argv_sanitized": "plan mission"
+        });
+        let s = log_entry_line(&v);
+        assert_eq!(
+            s,
+            "2023-11-14 22:13:21 [cmd claude] plan ok 12ms exit=0 goal=g-1 session=s1 argv=[plan mission]",
+            "{s}"
+        );
+        // 2) sub 与 cmd 不同值时以 sub 为准
+        let v_sub = serde_json::json!({
+            "ts": 1, "time": "t", "role": "claude", "event": "cmd",
+            "cmd": "evidence", "sub": "evidence", "outcome": "ok", "duration_ms": 3
+        });
+        assert!(log_entry_line(&v_sub).contains("[cmd claude] evidence ok 3ms"));
+        // 3) 旧记录没有 sub：回退到 cmd
+        let v_old = serde_json::json!({
+            "ts": 1, "time": "t", "role": "claude", "event": "cmd",
+            "cmd": "rotate", "outcome": "err", "duration_ms": 7,
+            "error": "pane 未找到"
+        });
+        let s_old = log_entry_line(&v_old);
+        assert_eq!(
+            s_old, "t [cmd claude] rotate err 7ms 错误：pane 未找到",
+            "{s_old}"
+        );
+        // 4) exit_code 为数字字符串也显示；非数字/缺失不显示
+        let v_str = serde_json::json!({
+            "ts": 1, "time": "t", "role": "claude", "event": "cmd",
+            "cmd": "finish", "sub": "finish", "outcome": "err",
+            "duration_ms": 9, "exit_code": "2", "error": "failed"
+        });
+        assert!(log_entry_line(&v_str).contains("finish err 9ms exit=2"));
+        let v_bad = serde_json::json!({
+            "ts": 1, "time": "t", "role": "claude", "event": "cmd",
+            "cmd": "finish", "outcome": "ok", "duration_ms": 9, "exit_code": "n/a"
+        });
+        let s_bad = log_entry_line(&v_bad);
+        assert!(!s_bad.contains("exit="), "非数字 exit_code 不显示：{s_bad}");
+        // 5) validate：timeout 可读展示 + goal/session/cursor（有就追加，没有不追加）
+        let v_to = serde_json::json!({
+            "ts": 1700000010, "time": "2023-11-14 22:13:30", "role": "claude",
+            "event": "validate", "outcome": "timeout", "duration_ms": 60000,
+            "cmd": "cargo test", "detail": "超时被杀", "dir": "/p",
+            "goal_id": "g-1", "session_id": "s1", "cursor": "T2"
+        });
+        let s_to = log_entry_line(&v_to);
+        assert_eq!(
+            s_to,
+            "2023-11-14 22:13:30 [validate claude] timeout（超时） 60000ms cmd=[cargo test] — 超时被杀 goal=g-1 session=s1 cursor=T2",
+            "{s_to}"
+        );
+        // 旧 validate 记录（无 goal/session/cursor）：与旧格式完全一致
+        let v_vp = serde_json::json!({
+            "ts": 1700000003, "time": "2023-11-14 22:13:23", "role": "claude",
+            "event": "validate", "outcome": "passed", "duration_ms": 42,
+            "cmd": "cargo test", "detail": "42 passed", "dir": "/p", "goal_id": "g-1"
+        });
+        assert_eq!(
+            log_entry_line(&v_vp),
+            "2023-11-14 22:13:23 [validate claude] passed 42ms cmd=[cargo test] — 42 passed goal=g-1",
+            "{}",
+            log_entry_line(&v_vp)
+        );
+    }
+
+    /// `logs --event validate --json`（子进程端到端）能验证 validate 事件带 goal_id /
+    /// session_id / cursor；同时验证 `logs --json` 的 cmd 事件带 `sub`（与 `cmd` 同值）。
+    #[test]
+    fn logs_e2e_validate_ctx_and_cmd_sub_fields() {
+        let root = std::env::temp_dir().join(format!("vg-logs-e2e-t4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        let st_dir = root.join("state");
+        let cfgdir = root.join("cfg");
+        for d in [&proj, &st_dir, &cfgdir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let cfg = cfgdir.join("config.toml");
+        std::fs::write(&cfg, "[logging]\n").unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let tb = cli_binary_near(&exe).expect("应能找到 target/<profile>/vibe-goal");
+        // 当前会话（run_logs_cli 设 CLAUDE_CODE_SESSION_ID=logs-e2e）预置 goal state
+        let gdir = proj.join(".vibe-anchor/goal/sessions/logs-e2e");
+        std::fs::create_dir_all(&gdir).unwrap();
+        let st = serde_json::json!({
+            "version": 1, "goal_id": "g-t4", "mission": "m", "lifecycle": "pursuing",
+            "cursor": "T2", "session_id": "logs-e2e"
+        });
+        std::fs::write(gdir.join("state.json"), serde_json::to_string(&st).unwrap()).unwrap();
+        let gstate = root.join("gs-t4");
+        std::fs::create_dir_all(&gstate).unwrap();
+        let pa = proj.to_string_lossy().to_string();
+        let line = |v: serde_json::Value| serde_json::to_string(&v).unwrap();
+        let lv = line(serde_json::json!({
+            "ts": 1700000010, "time": "2023-11-14 22:13:30", "role": "claude",
+            "event": "validate", "outcome": "timeout", "duration_ms": 60000,
+            "cmd": "cargo test", "detail": "超时被杀", "dir": pa,
+            "goal_id": "g-t4", "session_id": "logs-e2e", "cursor": "T2"
+        }));
+        let lc = line(serde_json::json!({
+            "ts": 1700000011, "time": "2023-11-14 22:13:31", "role": "claude",
+            "event": "cmd", "cmd": "finish", "sub": "finish", "outcome": "ok",
+            "duration_ms": 9, "exit_code": 0, "dir": pa,
+            "goal_id": "g-t4", "session_id": "logs-e2e", "argv_sanitized": "finish"
+        }));
+        // 每次调用前重置 goal.log（logs 自身会往 goal.log 追加 cmd 记录）
+        let reset = || std::fs::write(gstate.join("goal.log"), format!("{lv}\n{lc}\n")).unwrap();
+        // 1) --event validate --json：JSON 里有 goal_id/session_id/cursor
+        reset();
+        let (out, err, ok) = run_logs_cli(
+            &tb,
+            &proj,
+            &gstate,
+            &st_dir,
+            &cfg,
+            &["--tail", "0", "--event", "validate", "--json"],
+        );
+        assert!(ok, "logs 失败：{err}");
+        let rows: Vec<serde_json::Value> = out
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
+            .collect();
+        assert_eq!(rows.len(), 1, "只应命中 validate 一条：{out}");
+        assert_eq!(rows[0]["event"], "validate", "{out}");
+        assert_eq!(rows[0]["goal_id"], "g-t4", "{out}");
+        assert_eq!(rows[0]["session_id"], "logs-e2e", "{out}");
+        assert_eq!(rows[0]["cursor"], "T2", "{out}");
+        assert_eq!(rows[0]["outcome"], "timeout", "{out}");
+        // 文本模式：timeout 可读展示 + goal/session/cursor
+        reset();
+        let (out_t, err_t, ok_t) = run_logs_cli(
+            &tb,
+            &proj,
+            &gstate,
+            &st_dir,
+            &cfg,
+            &["--tail", "0", "--event", "validate"],
+        );
+        assert!(ok_t, "logs 失败：{err_t}");
+        assert!(
+            out_t.contains(
+                "[validate claude] timeout（超时） 60000ms cmd=[cargo test] — 超时被杀 goal=g-t4 session=logs-e2e cursor=T2"
+            ),
+            "{out_t}"
+        );
+        // 2) --json：cmd 事件带 sub，且同时保留 cmd
+        reset();
+        let (out_c, err_c, ok_c) = run_logs_cli(
+            &tb,
+            &proj,
+            &gstate,
+            &st_dir,
+            &cfg,
+            &["--tail", "0", "--event", "cmd", "--json"],
+        );
+        assert!(ok_c, "logs 失败：{err_c}");
+        let crows: Vec<serde_json::Value> = out_c
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(crows.len(), 1, "只应命中 cmd 一条：{out_c}");
+        assert_eq!(crows[0]["cmd"], "finish", "{out_c}");
+        assert_eq!(crows[0]["sub"], "finish", "{out_c}");
+        // 文本模式：sub 行显示 exit=0
+        reset();
+        let (out_ct, _, _) = run_logs_cli(
+            &tb,
+            &proj,
+            &gstate,
+            &st_dir,
+            &cfg,
+            &["--tail", "0", "--event", "cmd"],
+        );
+        assert!(
+            out_ct.contains(
+                "2023-11-14 22:13:31 [cmd claude] finish ok 9ms exit=0 goal=g-t4 session=logs-e2e argv=[finish]"
+            ),
+            "{out_ct}"
+        );
+        // 3) 真实调用 `vibe-goal logs --help`（经 log_cmd_and_run 写 cmd 事件）→ JSON 里有 sub 且等于 cmd
+        let _ = std::fs::remove_dir_all(&gstate);
+        std::fs::create_dir_all(&gstate).unwrap();
+        let (_, _, ok_h) = run_logs_cli(&tb, &proj, &gstate, &st_dir, &cfg, &["--help"]);
+        assert!(ok_h);
+        let entries = goal_log_entries(&gstate.join("goal.log"));
+        let cmd_rows: Vec<&serde_json::Value> = entries
+            .iter()
+            .filter(|v| log_str(v, "event") == "cmd")
+            .collect();
+        assert!(!cmd_rows.is_empty(), "logs --help 应写一条 cmd 事件");
+        let row = cmd_rows.last().unwrap();
+        assert_eq!(log_str(row, "cmd"), "logs", "{row}");
+        assert_eq!(
+            log_str(row, "sub"),
+            "logs",
+            "cmd 事件应带 sub 且与 cmd 同值：{row}"
+        );
+        assert_eq!(
+            row.get("exit_code").and_then(|x| x.as_i64()),
+            Some(0),
+            "{row}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `run_validate_with_timeout` 写入的 validate 事件带 goal_id / session_id / cursor：
+    /// 项目目录有当前会话 state 时取到值；没有 state 时留空且不报错。
+    #[test]
+    fn validate_event_carries_goal_session_cursor_unit() {
+        let root = std::env::temp_dir().join(format!("vg-val-ctx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        let bare = root.join("bare");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&bare).unwrap();
+        let _lg = crate::goallog::with_log_path_for_tests(root.join("goal.log"));
+        let _cfg = crate::goallog::with_log_config_for_tests(crate::config::Logging {
+            goal_log_mb: 0,
+            max_total_mb: 0,
+            ..Default::default()
+        });
+        let _sid = apply_session_override(Some("sess-ctx-1".into()));
+        let _tmx = apply_tmux_override(Some(String::new()));
+        // 预置当前会话的 goal state（goal_id/cursor 有值；session_id 留空 → 回退当前会话）
+        let mut st = state_with(task_with_criteria(1, 2));
+        st.goal_id = "g-val-ctx".into();
+        st.cursor = "T3".into();
+        st.session_id = String::new();
+        save_state_for(&proj, "sess-ctx-1", &st).unwrap();
+        // 1) 有 state：三个字段都取到（通过 ctx_dir 指向有 state 的项目目录）
+        {
+            let _ctx = crate::goallog::set_ctx_dir(&proj);
+            assert!(run_validate_with_timeout(&proj, "echo ok-ctx", 5).is_ok());
+        }
+        // 2) 无 state：不报错，goal_id/cursor 留空，session_id 仍是当前会话
+        {
+            let _ctx = crate::goallog::set_ctx_dir(&bare);
+            assert!(run_validate_with_timeout(&bare, "echo ok-bare", 5).is_ok());
+        }
+        let entries = goal_log_entries(&root.join("goal.log"));
+        let vals: Vec<&serde_json::Value> = entries
+            .iter()
+            .filter(|v| log_str(v, "event") == "validate")
+            .collect();
+        assert_eq!(vals.len(), 2, "两次 validate 各一条：{vals:?}");
+        let v_with = vals[0];
+        assert_eq!(log_str(v_with, "outcome"), "passed", "{v_with}");
+        assert_eq!(log_str(v_with, "goal_id"), "g-val-ctx", "{v_with}");
+        assert_eq!(log_str(v_with, "session_id"), "sess-ctx-1", "{v_with}");
+        assert_eq!(log_str(v_with, "cursor"), "T3", "{v_with}");
+        // 文本展示能看到这三字段与 passed
+        let line = log_entry_line(v_with);
+        assert!(
+            line.contains("goal=g-val-ctx session=sess-ctx-1 cursor=T3"),
+            "{line}"
+        );
+        let v_bare = vals[1];
+        assert_eq!(log_str(v_bare, "outcome"), "passed", "{v_bare}");
+        assert_eq!(log_str(v_bare, "goal_id"), "", "{v_bare}");
+        assert_eq!(log_str(v_bare, "session_id"), "sess-ctx-1", "{v_bare}");
+        assert_eq!(log_str(v_bare, "cursor"), "", "{v_bare}");
+        let line_bare = log_entry_line(v_bare);
+        assert!(
+            !line_bare.contains("goal=") && !line_bare.contains("cursor="),
+            "空 goal/cursor 不显示：{line_bare}"
+        );
+        assert!(line_bare.contains("session=sess-ctx-1"), "{line_bare}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `logs --outcome / --since / --until / --grep / --events` 子进程端到端测试。
+    #[test]
+    fn logs_e2e_outcome_time_grep_and_events() {
+        let root = std::env::temp_dir().join(format!("vg-logs-e2e-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj_a = root.join("proj-a");
+        let proj_b = root.join("proj-b");
+        let st_dir = root.join("state");
+        let cfgdir = root.join("cfg");
+        for d in [&proj_a, &proj_b, &st_dir, &cfgdir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::create_dir_all(proj_a.join(".vibe-anchor/goal/sessions/s1")).unwrap();
+        std::fs::write(
+            proj_a.join(".vibe-anchor/goal/sessions/s1/state.json"),
+            "{}",
+        )
+        .unwrap();
+        let cfg = cfgdir.join("config.toml");
+        std::fs::write(&cfg, "[logging]\n").unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let tb = cli_binary_near(&exe).expect("应能找到 target/<profile>/vibe-goal");
+        let pa = proj_a.to_string_lossy().to_string();
+        let pb = proj_b.to_string_lossy().to_string();
+
+        let g1 = root.join("gs-new");
+        write_logs_fixture(&g1, &pa, &pb);
+        // 追加一条 timeout 的 validate（ts=1700000010，本项目）用于多选过滤
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(g1.join("goal.log"))
+                .unwrap();
+            let l = serde_json::to_string(&serde_json::json!({
+                "ts": 1700000010, "time": "2023-11-14 22:13:30", "role": "claude",
+                "event": "validate", "outcome": "timeout", "duration_ms": 60000,
+                "cmd": "cargo test", "detail": "超时被杀", "dir": pa, "goal_id": "g-1"
+            }))
+            .unwrap();
+            writeln!(f, "{l}").unwrap();
+        }
+        // 每次调用前重置 fixture：logs 自身也会往 goal.log 追加一条 cmd 记录，
+        // 不重置会污染后续查询的匹配结果。
+        let reset_g1 = |g: &std::path::Path| {
+            let _ = std::fs::remove_dir_all(g);
+            write_logs_fixture(g, &pa, &pb);
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(g.join("goal.log"))
+                .unwrap();
+            let l = serde_json::to_string(&serde_json::json!({
+                "ts": 1700000010, "time": "2023-11-14 22:13:30", "role": "claude",
+                "event": "validate", "outcome": "timeout", "duration_ms": 60000,
+                "cmd": "cargo test", "detail": "超时被杀", "dir": pa, "goal_id": "g-1"
+            }))
+            .unwrap();
+            writeln!(f, "{l}").unwrap();
+        };
+        let run_g1 = |args: &[&str]| {
+            reset_g1(&g1);
+            run_logs_cli(&tb, &proj_a, &g1, &st_dir, &cfg, args)
+        };
+
+        // 1) --outcome err：只保留 err 记录（本项目内的 lb2 属于项目 B，故默认应为空；用 --all 看）
+        let (out1, err1, ok1) = run_g1(&["--all", "--tail", "0", "--outcome", "err"]);
+        assert!(ok1, "{err1}");
+        let l1: Vec<&str> = out1.lines().collect();
+        assert_eq!(l1.len(), 2, "应只保留 err 一条：{out1}");
+        assert!(
+            l1[1].contains("rotate err 7ms goal=g-2 session=s9"),
+            "{out1}"
+        );
+        assert!(!out1.contains("plan ok"), "ok 记录应被过滤：{out1}");
+
+        // 逗号多选 err,timeout
+        let (out2, err2, ok2) = run_g1(&["--all", "--tail", "0", "--outcome", "err,timeout"]);
+        assert!(ok2, "{err2}");
+        let l2: Vec<&str> = out2.lines().collect();
+        assert_eq!(l2.len(), 3, "err + timeout 各一条：{out2}");
+        assert!(out2.contains("rotate err"), "{out2}");
+        assert!(out2.contains("timeout（超时） 60000ms"), "{out2}");
+        assert!(!out2.contains("passed"), "passed 应被过滤：{out2}");
+        let (out2b, _, _) = run_g1(&["--tail", "0", "--outcome", "timeout"]);
+        assert_eq!(out2b.lines().count(), 2, "本项目 timeout 1 条：{out2b}");
+        assert!(
+            out2b.contains("[validate claude] timeout（超时） 60000ms cmd=[cargo test]"),
+            "{out2b}"
+        );
+
+        // 2) --since / --until：闭区间 [1700000003, 1700000005] → validate(passed) + hook + watchdog
+        let (out3, err3, ok3) = run_g1(&[
+            "--tail",
+            "0",
+            "--since",
+            "1700000003",
+            "--until",
+            "1700000005",
+        ]);
+        assert!(ok3, "{err3}");
+        let l3: Vec<&str> = out3.lines().collect();
+        assert_eq!(l3.len(), 4, "头 + 3 条：{out3}");
+        assert!(out3.contains("共匹配 3 条"), "{out3}");
+        assert!(out3.contains("[validate claude] passed 42ms"), "{out3}");
+        assert!(out3.contains("[hook claude] decision=turn"), "{out3}");
+        assert!(out3.contains("[watchdog claude] nudged"), "{out3}");
+        assert!(
+            !out3.contains("plan ok") && !out3.contains("归档 transcript"),
+            "区间外应被过滤：{out3}"
+        );
+        // 边界：since=until=1700000004 只留 hook；until 早于 since 报错
+        let (out3b, _, _) = run_g1(&[
+            "--tail",
+            "0",
+            "--since",
+            "1700000004",
+            "--until",
+            "1700000004",
+        ]);
+        assert_eq!(out3b.lines().count(), 2, "单点闭区间：{out3b}");
+        assert!(out3b.contains("[hook claude] decision=turn"), "{out3b}");
+        let (_, err3c, ok3c) = run_g1(&["--since", "1700000005", "--until", "1700000003"]);
+        assert!(!ok3c, "since > until 应报错");
+        assert!(err3c.contains("时间窗口无效"), "{err3c}");
+        // 日期格式：取 ts=1700000004 的本地日期，--since/--until 同一天应包含该记录（按本地时区）
+        let local_date = crate::util::fmt_time(1700000004)[..10].to_string();
+        let (out3d, err3d, ok3d) = run_g1(&[
+            "--tail",
+            "0",
+            "--since",
+            &local_date,
+            "--until",
+            &local_date,
+        ]);
+        assert!(ok3d, "{err3d}");
+        assert!(
+            out3d.contains("[hook claude] decision=turn"),
+            "日期窗口（{local_date}）应命中当日 hook 记录：{out3d}"
+        );
+        // 相对时长：--since 10m / --since 1d 相对 now 都在 fixture 的 170000000x 之后 → 0 条匹配
+        let (out3e, _, _) = run_g1(&["--tail", "0", "--since", "1d"]);
+        assert!(
+            out3e.starts_with("（没有匹配的日志："),
+            "相对时长应过滤掉旧记录：{out3e}"
+        );
+        // 非法时间报错
+        let (_, err3f, ok3f) = run_g1(&["--since", "notatime"]);
+        assert!(!ok3f, "非法 --since 应报错");
+        assert!(err3f.contains("时间参数无法解析：notatime"), "{err3f}");
+
+        // 3) --grep：对 detail/error/argv/note 等字符串字段不区分大小写子串匹配
+        let (out4, err4, ok4) = run_g1(&["--tail", "0", "--grep", "PANE"]);
+        assert!(ok4, "{err4}");
+        assert!(
+            out4.starts_with("（没有匹配的日志："),
+            "项目 A 无 pane 记录，--grep 应过滤掉所有未命中行：{out4}"
+        );
+        let (out4b, _, _) = run_g1(&["--all", "--tail", "0", "--grep", "PANE"]);
+        let lb: Vec<&str> = out4b.lines().collect();
+        assert_eq!(
+            lb.len(),
+            2,
+            "不分大小写命中 error 字段 pane 未找到：{out4b}"
+        );
+        assert!(
+            out4b.contains("rotate err 7ms goal=g-2 session=s9"),
+            "{out4b}"
+        );
+        let (out4c, _, _) = run_g1(&["--tail", "0", "--grep", "cargo"]);
+        assert!(
+            out4c.contains("[validate claude] passed 42ms cmd=[cargo test]")
+                && out4c.contains("timeout"),
+            "grep cmd 字段与 detail 多行命中：{out4c}"
+        );
+        assert!(
+            !out4c.contains("[hook claude]"),
+            "未命中行应被过滤：{out4c}"
+        );
+        // --grep 与 --outcome 组合
+        let (out4d, _, _) = run_g1(&["--tail", "0", "--grep", "cargo", "--outcome", "timeout"]);
+        let ld: Vec<&str> = out4d.lines().collect();
+        assert_eq!(ld.len(), 2, "grep+outcome 组合只留 timeout：{out4d}");
+        assert!(out4d.contains("超时被杀"), "{out4d}");
+
+        // 4) --events：读 events.log 及轮转分片，支持 --tail/--event/--session/--json，不按 dir 过滤
+        let ev = |v: serde_json::Value| serde_json::to_string(&v).unwrap();
+        let e1 = ev(serde_json::json!({
+            "ts": 1700000101, "time": "2023-11-14 22:15:01", "role": "claude",
+            "event": "goal.human-detach", "session": "s1", "detail": "旧分片事件",
+            "dir": "/other/project"
+        }));
+        let e2 = ev(serde_json::json!({
+            "ts": 1700000102, "time": "2023-11-14 22:15:02", "role": "claude",
+            "event": "goal.rotate", "session": "s2", "detail": "轮转会话",
+            "result": "ok", "dir": "/other/project"
+        }));
+        let e3 = ev(serde_json::json!({
+            "ts": 1700000103, "time": "2023-11-14 22:15:03", "role": "human",
+            "event": "goal.human-attach", "session": "s1", "detail": "CPU 人工接管",
+            "mode": "attach", "dir": pa
+        }));
+        std::fs::write(
+            st_dir.join("events.log.1"),
+            format!("{e1}\n不是 JSON 的坏行\n"),
+        )
+        .unwrap();
+        std::fs::write(st_dir.join("events.log"), format!("{e2}\n{e3}\n")).unwrap();
+
+        // 文本模式：默认 tail=50 全部，含分片，不按 dir 过滤，单行可读
+        let (out5, err5, ok5) = run_g1(&["--events"]);
+        assert!(ok5, "{err5}");
+        let l5: Vec<&str> = out5.lines().collect();
+        assert!(
+            l5[0].starts_with(&format!(
+                "vibe-anchor 事件日志（显示最近 3 条，共匹配 3 条；源：{}",
+                st_dir.join("events.log").display()
+            )),
+            "events 表头：{out5}"
+        );
+        assert_eq!(l5.len(), 4, "头 + 3 条（跳过坏行）：{out5}");
+        assert!(
+            l5[1].contains("[goal.human-detach claude] session=s1 旧分片事件"),
+            "{out5}"
+        );
+        assert!(
+            l5[2].contains("[goal.rotate claude] session=s2 轮转会话"),
+            "{out5}"
+        );
+        assert!(
+            l5[3].contains("[goal.human-attach human] session=s1 CPU 人工接管"),
+            "{out5}"
+        );
+        // 不按 dir 过滤：/other/project 的旧分片事件照样出现
+        assert!(out5.contains("旧分片事件"), "{out5}");
+        // 文本模式 --tail 2 只留最近 2 条
+        let (out5t, _, _) = run_g1(&["--events", "--tail", "2"]);
+        let l5t: Vec<&str> = out5t.lines().collect();
+        assert_eq!(l5t.len(), 3, "{out5t}");
+        assert!(out5t.contains("显示最近 2 条，共匹配 3 条"), "{out5t}");
+        // --event / --session 过滤
+        let (out5e, _, _) = run_g1(&["--events", "--event", "goal.rotate"]);
+        assert!(
+            out5e.contains("轮转会话") && !out5e.contains("旧分片事件"),
+            "{out5e}"
+        );
+        assert_eq!(out5e.lines().count(), 2, "{out5e}");
+        let (out5s, _, _) = run_g1(&["--events", "--session", "s1"]);
+        assert!(
+            out5s.lines().count() == 3,
+            "s1 命中分片+主文件 2 条：{out5s}"
+        );
+        assert!(
+            out5s.contains("旧分片事件") && out5s.contains("CPU 人工接管"),
+            "{out5s}"
+        );
+        assert!(!out5s.contains("轮转会话"), "{out5s}");
+        // --grep 在 events 上也生效（不区分大小写，匹配 detail/额外字段）
+        let (out5g, _, _) = run_g1(&["--events", "--grep", "cpu"]);
+        let l5g: Vec<&str> = out5g.lines().collect();
+        assert_eq!(l5g.len(), 2, "grep cpu 命中 human-attach 的 CPU：{out5g}");
+        // --json：返回 path/files/lines（含分片文件列表与原始 JSON 行）
+        let (out5j, err5j, ok5j) = run_g1(&["--events", "--json", "--tail", "2"]);
+        assert!(ok5j, "{err5j}");
+        let v5j: serde_json::Value = serde_json::from_str(&out5j).unwrap();
+        assert_eq!(
+            v5j["path"],
+            st_dir.join("events.log").to_string_lossy().as_ref(),
+            "{v5j}"
+        );
+        let files5 = v5j["files"].as_array().unwrap();
+        assert_eq!(files5.len(), 2, "应列出 .1 分片与主文件：{v5j}");
+        assert!(
+            files5[0]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("events.log.1"),
+            "{v5j}"
+        );
+        assert_eq!(
+            files5[1]["path"].as_str().unwrap(),
+            v5j["path"].as_str().unwrap()
+        );
+        let lines5 = v5j["lines"].as_array().unwrap();
+        assert_eq!(lines5.len(), 2, "--tail 2 只留最近 2 条：{v5j}");
+        assert!(lines5[0].as_str().unwrap().contains("轮转会话"), "{v5j}");
+        assert!(
+            lines5[1].as_str().unwrap().contains("CPU 人工接管"),
+            "{v5j}"
+        );
+        // 空 events.log：明确提示且 --json 返回空 lines
+        let empty_st = root.join("state-empty");
+        std::fs::create_dir_all(&empty_st).unwrap();
+        let (out5c, _, ok5c) = run_logs_cli(&tb, &proj_a, &g1, &empty_st, &cfg, &["--events"]);
+        assert!(ok5c);
+        assert!(out5c.starts_with("（没有匹配的事件日志："), "{out5c}");
+        let (out5cj, _, ok5cj) =
+            run_logs_cli(&tb, &proj_a, &g1, &empty_st, &cfg, &["--events", "--json"]);
+        assert!(ok5cj);
+        let v5cj: serde_json::Value = serde_json::from_str(&out5cj).unwrap();
+        assert_eq!(v5cj["lines"].as_array().unwrap().len(), 0, "{v5cj}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// `archive_transcript_with` 归档后按传入的 `[logging]` 清理旧归档：
     /// 份数触发 / 大小触发 / 始终保留最新一份，并在 archive 事件里记录 keep/max_bytes/removed。
     #[test]
@@ -22503,6 +24021,177 @@ mod tests {
 
     /// 子进程 `insights` 读取轮转后的 goal-watchdog.log（`.1` 分片 + 主文件合并统计），
     /// `--json` / `--top` / 文本输出均可用。
+    /// `build_log_observability` 纯函数：事件分布、cmd 成败与成功率、最慢命令 top、
+    /// 错误 Top、最近 cmd 失败（最多 5 条、按时间升序），坏行/非 JSON/空行/非对象跳过；空输入全零。
+    #[test]
+    fn build_log_observability_unit() {
+        let line = |v: serde_json::Value| serde_json::to_string(&v).unwrap();
+        let lines: Vec<String> = vec![
+            line(
+                serde_json::json!({"ts": 100, "event": "cmd", "cmd": "plan", "outcome": "ok", "duration_ms": 10}),
+            ),
+            line(
+                serde_json::json!({"ts": 200, "event": "cmd", "cmd": "validate", "outcome": "ok", "duration_ms": 50}),
+            ),
+            line(
+                serde_json::json!({"ts": 300, "event": "cmd", "cmd": "finish", "outcome": "err", "duration_ms": 5, "error": "boom"}),
+            ),
+            line(
+                serde_json::json!({"ts": 400, "event": "cmd", "cmd": "finish", "outcome": "timeout", "duration_ms": 99, "error": "boom"}),
+            ),
+            line(
+                serde_json::json!({"ts": 500, "event": "cmd", "cmd": "rotate", "outcome": "err", "duration_ms": 7, "error": "pane 未找到"}),
+            ),
+            line(
+                serde_json::json!({"ts": 600, "event": "cmd", "cmd": "logs", "outcome": "err", "duration_ms": 1, "error": "boom"}),
+            ),
+            line(
+                serde_json::json!({"ts": 700, "event": "cmd", "cmd": "status", "outcome": "err", "duration_ms": 2, "error": "向上"}),
+            ),
+            line(
+                serde_json::json!({"ts": 800, "event": "cmd", "cmd": "evidence", "outcome": "err", "duration_ms": 3, "error": "boom"}),
+            ),
+            line(
+                serde_json::json!({"ts": 900, "event": "validate", "outcome": "passed", "duration_ms": 20}),
+            ),
+            line(
+                serde_json::json!({"ts": 1000, "event": "history", "history_event": "plan-created"}),
+            ),
+            "不是 JSON 的坏行".to_string(),
+            "[1,2,3]".to_string(),
+            "{}".to_string(),
+            String::new(),
+        ];
+        let obs = build_log_observability(&lines, 3);
+        assert_eq!(obs.log_events.get("cmd").copied(), Some(8), "{obs:?}");
+        assert_eq!(obs.log_events.get("validate").copied(), Some(1));
+        assert_eq!(obs.log_events.get("history").copied(), Some(1));
+        assert_eq!(
+            obs.log_events.len(),
+            3,
+            "坏行/非对象/空行不计：{:?}",
+            obs.log_events
+        );
+        assert_eq!(obs.cmd_outcomes.get("ok").copied(), Some(2));
+        assert_eq!(obs.cmd_outcomes.get("err").copied(), Some(5));
+        assert_eq!(obs.cmd_outcomes.get("timeout").copied(), Some(1));
+        assert!(
+            (obs.cmd_success_rate - 2.0 / 8.0).abs() < 1e-9,
+            "{}",
+            obs.cmd_success_rate
+        );
+        // slowest_cmds：按耗时降序、top=3 截断
+        assert_eq!(obs.slowest_cmds.len(), 3, "{:?}", obs.slowest_cmds);
+        assert_eq!(
+            obs.slowest_cmds[0],
+            InsightSlowCmd {
+                cmd: "finish".into(),
+                outcome: "timeout".into(),
+                duration_ms: 99
+            }
+        );
+        assert_eq!(obs.slowest_cmds[1].cmd, "validate");
+        assert_eq!(obs.slowest_cmds[2].cmd, "plan");
+        // errors_top：按次数降序再按文本升序、top=3 截断（boom×4、pane 未找到×1、向上×1）
+        let errs: Vec<(String, usize)> = obs
+            .errors_top
+            .iter()
+            .map(|e| (e.error.clone(), e.count))
+            .collect();
+        assert_eq!(
+            errs,
+            vec![
+                ("boom".to_string(), 4),
+                ("pane 未找到".to_string(), 1),
+                ("向上".to_string(), 1)
+            ],
+            "{:?}",
+            obs.errors_top
+        );
+        // recent_errors：最多 5 条、按 ts 升序（最旧在前），全部是 cmd 非 ok 记录
+        assert_eq!(obs.recent_errors.len(), 5, "{:?}", obs.recent_errors);
+        assert_eq!(
+            obs.recent_errors[0].ts, 400,
+            "只保留最近 5 条，最早的 ts=300 被挤掉"
+        );
+        assert_eq!(obs.recent_errors[0].cmd, "finish");
+        assert_eq!(obs.recent_errors[0].outcome, "timeout");
+        assert_eq!(obs.recent_errors[4].ts, 800);
+        assert_eq!(obs.recent_errors[4].cmd, "evidence");
+        assert!(
+            obs.recent_errors[4].time.contains("-"),
+            "time 由 fmt_time 填充：{}",
+            obs.recent_errors[4].time
+        );
+        // 空输入：全默认，不 panic；top=0 时列表为空、成功率仍按 cmd 事件计数
+        let empty = build_log_observability(&[], 5);
+        assert!(empty.log_events.is_empty() && empty.cmd_outcomes.is_empty());
+        assert_eq!(empty.cmd_success_rate, 0.0);
+        assert!(
+            empty.slowest_cmds.is_empty()
+                && empty.errors_top.is_empty()
+                && empty.recent_errors.is_empty()
+        );
+        let zero_top = build_log_observability(&lines, 0);
+        assert!(zero_top.slowest_cmds.is_empty() && zero_top.errors_top.is_empty());
+        assert_eq!(
+            zero_top.recent_errors.len(),
+            5,
+            "recent_errors 不受 --top 控制"
+        );
+    }
+
+    /// `attach_log_observability` 把统计并入 Insights（JSON 字段落位、文本「操作日志统计」段、
+    /// 空 goal.log 显示 0 条），且 `build_insights` 原签名不变。
+    #[test]
+    fn attach_log_observability_to_insights_unit() {
+        let ins = build_insights(&[], &[], 300, 5);
+        let mut ins = ins;
+        assert!(ins.log_events.is_empty());
+        let js = serde_json::to_value(&ins).unwrap();
+        for k in [
+            "log_events",
+            "cmd_outcomes",
+            "cmd_success_rate",
+            "slowest_cmds",
+            "errors_top",
+            "recent_errors",
+        ] {
+            assert!(js.get(k).is_some(), "Insights JSON 应含 {k}：{js}");
+        }
+        let r_empty = render_insights(&ins);
+        assert!(
+            r_empty.contains("操作日志统计（goal.log）：0 条"),
+            "{r_empty}"
+        );
+        let lines = vec![
+            serde_json::to_string(&serde_json::json!({"ts": 100, "event": "cmd", "cmd": "plan", "outcome": "ok", "duration_ms": 12})).unwrap(),
+            serde_json::to_string(&serde_json::json!({"ts": 200, "event": "cmd", "cmd": "rotate", "outcome": "err", "duration_ms": 7, "error": "pane 未找到"})).unwrap(),
+        ];
+        let obs = build_log_observability(&lines, 5);
+        attach_log_observability(&mut ins, obs);
+        assert_eq!(ins.log_events.get("cmd").copied(), Some(2));
+        assert!((ins.cmd_success_rate - 0.5).abs() < 1e-9);
+        let js2 = serde_json::to_value(&ins).unwrap();
+        assert_eq!(js2["cmd_outcomes"]["ok"], 1, "{js2}");
+        assert_eq!(js2["slowest_cmds"][0]["cmd"], "plan", "{js2}");
+        assert_eq!(js2["errors_top"][0]["error"], "pane 未找到", "{js2}");
+        assert_eq!(js2["recent_errors"][0]["cmd"], "rotate", "{js2}");
+        let r = render_insights(&ins);
+        assert!(r.contains("操作日志统计（goal.log）："), "{r}");
+        assert!(r.contains("事件分布：cmd=2"), "{r}");
+        assert!(r.contains("cmd 成功率：50.0%（err=1 · ok=1）"), "{r}");
+        assert!(r.contains("最慢命令：plan ok 12ms；rotate err 7ms"), "{r}");
+        assert!(
+            r.contains("错误 Top：") && r.contains("1. pane 未找到 ×1"),
+            "{r}"
+        );
+        assert!(
+            r.contains("最近失败：") && r.contains("rotate err 7ms — pane 未找到"),
+            "{r}"
+        );
+    }
+
     #[test]
     fn insights_reads_rotated_watchdog_log_e2e() {
         let root = std::env::temp_dir().join(format!("vg-insights-rot-{}", std::process::id()));
@@ -22612,8 +24301,505 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// 子进程 `insights` 接入 goal.log（跨 `.1` 分片与主文件）：`--json` 的 log_events /
+    /// cmd_outcomes / cmd_success_rate / slowest_cmds / errors_top / recent_errors，
+    /// 文本「操作日志统计」段，以及空 goal.log 优雅显示 0 条。
+    #[test]
+    fn insights_goal_log_observability_e2e() {
+        let root = std::env::temp_dir().join(format!("vg-insights-goallog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        let st_dir = root.join("state");
+        let cfgdir = root.join("cfg");
+        let gstate = root.join("gstate");
+        for d in [&proj, &st_dir, &cfgdir, &gstate] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let cfg = cfgdir.join("config.toml");
+        std::fs::write(&cfg, "[logging]\n").unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let tb = cli_binary_near(&exe).expect("应能找到 target/<profile>/vibe-goal");
+        let run_ins = |gstate: &std::path::Path, args: &[&str]| -> (String, String, bool) {
+            let out = std::process::Command::new(&tb)
+                .arg("insights")
+                .args(args)
+                .current_dir(&proj)
+                .env("VIBE_GOAL_STATE_DIR", gstate)
+                .env("VIBE_ANCHOR_STATE_DIR", &st_dir)
+                .env("VIBE_ANCHOR_CONFIG", &cfg)
+                .env_remove("CLAUDE_CODE_SESSION_ID")
+                .env_remove("VIBE_ANCHOR_SESSION")
+                .env_remove("VIBE_ANCHOR_DIR")
+                .output()
+                .unwrap();
+            (
+                String::from_utf8_lossy(&out.stdout).to_string(),
+                String::from_utf8_lossy(&out.stderr).to_string(),
+                out.status.success(),
+            )
+        };
+
+        // insights 自身也走 log_cmd_and_run，会在读完日志后追加一条 cmd=insights 事件；
+        // 每次调用前清空并重写 fixture，保证断言符合预期。
+        let clear_logs = |g: &std::path::Path| {
+            for f in [
+                "goal.log",
+                "goal.log.1",
+                "goal-watchdog.log",
+                "goal-watchdog.log.1",
+            ] {
+                let _ = std::fs::remove_file(g.join(f));
+            }
+        };
+
+        // 1) 空 goal.log：成功退出、JSON 字段存在且为 0/空、文本显示 0 条不报错
+        clear_logs(&gstate);
+        let (out0, err0, ok0) = run_ins(&gstate, &["--json"]);
+        assert!(ok0, "空日志 insights 应成功：{err0}");
+        let js0: serde_json::Value = serde_json::from_str(&out0).unwrap();
+        assert!(js0["log_events"].as_object().unwrap().is_empty(), "{js0}");
+        assert!(js0["cmd_outcomes"].as_object().unwrap().is_empty(), "{js0}");
+        assert_eq!(js0["cmd_success_rate"].as_f64(), Some(0.0), "{js0}");
+        assert!(js0["slowest_cmds"].as_array().unwrap().is_empty(), "{js0}");
+        assert!(js0["errors_top"].as_array().unwrap().is_empty(), "{js0}");
+        assert!(js0["recent_errors"].as_array().unwrap().is_empty(), "{js0}");
+        clear_logs(&gstate);
+        let (text0, err_text0, ok_text0) = run_ins(&gstate, &[]);
+        assert!(ok_text0, "空日志文本 insights 应成功：{err_text0}");
+        assert!(text0.contains("操作日志统计（goal.log）：0 条"), "{text0}");
+
+        // 2) 写入 fixture：.1 分片 + 主文件（跨分片合并统计、坏行跳过）
+        let line = |v: serde_json::Value| serde_json::to_string(&v).unwrap();
+        // .1（旧分片）：plan ok ×2、rotate err ×1（含错误文本）、validate passed ×1
+        let old = format!(
+            "{}\n{}\n{}\n{}\n不是 JSON 的坏行\n",
+            line(
+                serde_json::json!({"ts": 1700000001, "event": "cmd", "cmd": "plan", "outcome": "ok", "duration_ms": 12})
+            ),
+            line(
+                serde_json::json!({"ts": 1700000002, "event": "cmd", "cmd": "plan", "outcome": "ok", "duration_ms": 30})
+            ),
+            line(
+                serde_json::json!({"ts": 1700000003, "event": "cmd", "cmd": "rotate", "outcome": "err", "duration_ms": 7, "error": "pane 未找到"})
+            ),
+            line(
+                serde_json::json!({"ts": 1700000004, "event": "validate", "outcome": "passed", "duration_ms": 42, "cmd": "cargo test"})
+            ),
+        );
+        // 主文件：finish err ×2（error=boom，其中 1 条 timeout）、logs ok ×1、history ×1、archive ×1、坏行
+        let main = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{{\"坏\":\n",
+            line(
+                serde_json::json!({"ts": 1700000005, "event": "cmd", "cmd": "finish", "outcome": "err", "duration_ms": 5, "error": "boom"})
+            ),
+            line(
+                serde_json::json!({"ts": 1700000006, "event": "cmd", "cmd": "finish", "outcome": "timeout", "duration_ms": 99, "error": "boom"})
+            ),
+            line(
+                serde_json::json!({"ts": 1700000007, "event": "cmd", "cmd": "logs", "outcome": "ok", "duration_ms": 3})
+            ),
+            line(
+                serde_json::json!({"ts": 1700000008, "event": "history", "history_event": "plan-created"})
+            ),
+            line(
+                serde_json::json!({"ts": 1700000009, "event": "archive", "detail": "归档 transcript"})
+            ),
+            line(
+                serde_json::json!({"ts": 1700000010, "event": "cmd", "cmd": "status", "outcome": "err", "duration_ms": 1, "error": "pane 未找到"})
+            ),
+        );
+        let write_fixture = |g: &std::path::Path| {
+            clear_logs(g);
+            std::fs::write(g.join("goal.log.1"), &old).unwrap();
+            std::fs::write(g.join("goal.log"), &main).unwrap();
+        };
+        write_fixture(&gstate);
+        let (out, err, ok) = run_ins(&gstate, &["--json", "--top", "2"]);
+        assert!(ok, "insights --json 失败：{err}");
+        let js: serde_json::Value = serde_json::from_str(&out).unwrap();
+        // 事件分布：cmd 7（plan2 + rotate1 + finish2 + logs1 + status1）、validate1、history1、archive1
+        assert_eq!(js["log_events"]["cmd"], 7, "{js}");
+        assert_eq!(js["log_events"]["validate"], 1, "{js}");
+        assert_eq!(js["log_events"]["history"], 1, "{js}");
+        assert_eq!(js["log_events"]["archive"], 1, "{js}");
+        assert_eq!(
+            js["log_events"].as_object().unwrap().len(),
+            4,
+            "坏行不应计入：{js}"
+        );
+        // cmd 成败：ok=3（plan2+logs1）、err=3（rotate1+finish1+status1）、timeout=1 → 成功率 3/7
+        assert_eq!(js["cmd_outcomes"]["ok"], 3, "{js}");
+        assert_eq!(js["cmd_outcomes"]["err"], 3, "{js}");
+        assert_eq!(js["cmd_outcomes"]["timeout"], 1, "{js}");
+        let rate = js["cmd_success_rate"].as_f64().unwrap();
+        assert!(
+            (rate - 3.0 / 7.0).abs() < 1e-9,
+            "cmd_success_rate={rate}：{js}"
+        );
+        // slowest_cmds：--top 2 只保留最慢 2 条（finish timeout 99ms、validate 没进 cmd 不计 → plan ok 30ms）
+        let slow = js["slowest_cmds"].as_array().unwrap();
+        assert_eq!(slow.len(), 2, "{js}");
+        assert_eq!(slow[0]["cmd"], "finish", "{js}");
+        assert_eq!(slow[0]["outcome"], "timeout", "{js}");
+        assert_eq!(slow[0]["duration_ms"], 99, "{js}");
+        assert_eq!(slow[1]["cmd"], "plan", "{js}");
+        assert_eq!(slow[1]["duration_ms"], 30, "{js}");
+        // errors_top：boom×2、pane 未找到×2（同次数按文本升序）
+        let errs = js["errors_top"].as_array().unwrap();
+        assert_eq!(errs.len(), 2, "{js}");
+        assert_eq!(errs[0]["error"], "boom", "{js}");
+        assert_eq!(errs[0]["count"], 2, "{js}");
+        assert_eq!(errs[1]["error"], "pane 未找到", "{js}");
+        assert_eq!(errs[1]["count"], 2, "{js}");
+        // recent_errors：4 条 cmd 失败、按 ts 升序
+        let rec = js["recent_errors"].as_array().unwrap();
+        assert_eq!(rec.len(), 4, "{js}");
+        assert_eq!(rec[0]["ts"], 1700000003, "{js}");
+        assert_eq!(rec[0]["cmd"], "rotate", "{js}");
+        assert_eq!(rec[0]["error"], "pane 未找到", "{js}");
+        assert_eq!(rec[3]["ts"], 1700000010, "{js}");
+        assert_eq!(rec[3]["cmd"], "status", "{js}");
+        assert!(rec[0]["time"].as_str().unwrap().contains('-'), "{js}");
+        // 文本输出：「操作日志统计」段含事件分布、成功率、最慢命令、错误 Top、最近失败
+        write_fixture(&gstate);
+        let (text, err_text, ok_text) = run_ins(&gstate, &["--top", "10"]);
+        assert!(ok_text, "文本 insights 失败：{err_text}");
+        assert!(text.contains("操作日志统计（goal.log）："), "{text}");
+        assert!(
+            text.contains("事件分布：") && text.contains("archive=1") && text.contains("cmd=7"),
+            "{text}"
+        );
+        assert!(
+            text.contains("cmd 成功率：42.9%（err=3 · ok=3 · timeout=1）"),
+            "{text}"
+        );
+        assert!(text.contains("最慢命令：finish timeout 99ms"), "{text}");
+        assert!(
+            text.contains("错误 Top：") && text.contains("1. boom ×2"),
+            "{text}"
+        );
+        assert!(
+            text.contains("最近失败：") && text.contains("status err 1ms — pane 未找到"),
+            "{text}"
+        );
+        // --top 1 时 slowest_cmds / errors_top 只取 1 条
+        write_fixture(&gstate);
+        let (out_top1, _, ok_top1) = run_ins(&gstate, &["--json", "--top", "1"]);
+        assert!(ok_top1);
+        let js_top1: serde_json::Value = serde_json::from_str(&out_top1).unwrap();
+        assert_eq!(
+            js_top1["slowest_cmds"].as_array().unwrap().len(),
+            1,
+            "{js_top1}"
+        );
+        assert_eq!(
+            js_top1["errors_top"].as_array().unwrap().len(),
+            1,
+            "{js_top1}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// 子进程 `logs --stats`：默认值（10MiB×3、archive 3/256MiB、总上限 80MiB）、
     /// 自定义 `[logging]`、`--json` 字段与文本输出、`--all` 跨项目汇总。
+    /// `build_logs_summary` 纯函数单测：事件分布、cmd 成败计数、平均/最大耗时、错误 Top、时间范围。
+    #[test]
+    fn build_logs_summary_unit() {
+        let rows: Vec<(serde_json::Value, String)> = vec![
+            (
+                serde_json::json!({"ts": 100, "event": "cmd", "cmd": "start", "outcome": "ok", "duration_ms": 10}),
+                String::new(),
+            ),
+            (
+                serde_json::json!({"ts": 200, "event": "cmd", "cmd": "start", "outcome": "ok", "duration_ms": 30}),
+                String::new(),
+            ),
+            (
+                serde_json::json!({"ts": 300, "event": "cmd", "cmd": "finish", "outcome": "err", "duration_ms": 5, "error": "boom"}),
+                String::new(),
+            ),
+            (
+                serde_json::json!({"ts": 400, "event": "cmd", "cmd": "finish", "outcome": "timeout", "duration_ms": 99, "error": "boom"}),
+                String::new(),
+            ),
+            (
+                serde_json::json!({"ts": 500, "event": "validate", "outcome": "passed", "duration_ms": 20, "cmd": "cargo test"}),
+                String::new(),
+            ),
+            (
+                serde_json::json!({"ts": 0, "event": "history"}),
+                String::new(),
+            ),
+        ];
+        let sm = build_logs_summary(&rows);
+        assert_eq!(sm["total_lines"], 6);
+        assert_eq!(sm["by_event"]["cmd"], 4);
+        assert_eq!(sm["by_event"]["validate"], 1);
+        assert_eq!(sm["by_event"]["history"], 1);
+        assert_eq!(sm["by_outcome"]["ok"], 2);
+        assert_eq!(sm["by_outcome"]["err"], 1);
+        assert_eq!(sm["by_outcome"]["timeout"], 1);
+        let cmds = sm["commands"].as_array().unwrap();
+        assert_eq!(cmds.len(), 2, "{sm}");
+        let start = cmds.iter().find(|c| c["cmd"] == "start").unwrap();
+        assert_eq!(start["count"], 2);
+        assert!((start["avg_duration_ms"].as_f64().unwrap() - 20.0).abs() < 1e-9);
+        assert_eq!(start["max_duration_ms"], 30);
+        let finish = cmds.iter().find(|c| c["cmd"] == "finish").unwrap();
+        assert_eq!(finish["count"], 2);
+        assert!((finish["avg_duration_ms"].as_f64().unwrap() - 52.0).abs() < 1e-9);
+        assert_eq!(finish["max_duration_ms"], 99);
+        let errs = sm["errors_top"].as_array().unwrap();
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0]["error"], "boom");
+        assert_eq!(errs[0]["count"], 2);
+        assert_eq!(sm["earliest_ts"], 100);
+        assert_eq!(sm["latest_ts"], 500);
+        // 空输入：全零/空，不 panic
+        let empty = build_logs_summary(&[]);
+        assert_eq!(empty["total_lines"], 0);
+        assert!(empty["by_event"].as_object().unwrap().is_empty());
+        assert!(empty["commands"].as_array().unwrap().is_empty());
+        assert!(empty["errors_top"].as_array().unwrap().is_empty());
+        assert!(empty["earliest_ts"].is_null());
+        assert!(empty["latest_ts"].is_null());
+    }
+
+    /// 子进程 e2e：`logs --summary`（文本与 JSON、过滤组合、空日志、坏行容错）
+    /// 与 `logs --stats` 新字段（units_note / stats_extra / 文本汇总行）。
+    #[test]
+    fn logs_summary_and_stats_extra_e2e() {
+        let root = std::env::temp_dir().join(format!("vg-logs-sum-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj_a = root.join("proj-a");
+        let proj_b = root.join("proj-b");
+        let st_dir = root.join("state");
+        let cfgdir = root.join("cfg");
+        for d in [&proj_a, &proj_b, &st_dir, &cfgdir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::create_dir_all(proj_a.join(".vibe-anchor/goal/sessions/s1")).unwrap();
+        std::fs::write(
+            proj_a.join(".vibe-anchor/goal/sessions/s1/state.json"),
+            "{}",
+        )
+        .unwrap();
+        let ad_a = proj_a.join(".vibe-anchor/goal/sessions/s1/archive");
+        std::fs::create_dir_all(&ad_a).unwrap();
+        std::fs::write(ad_a.join("a.bin"), vec![b'a'; 16]).unwrap();
+        let cfg = cfgdir.join("config.toml");
+        std::fs::write(&cfg, "[logging]\n").unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let tb = cli_binary_near(&exe).expect("应能找到 target/<profile>/vibe-goal");
+        let pa = proj_a.to_string_lossy().to_string();
+        let pb = proj_b.to_string_lossy().to_string();
+        let g1 = root.join("gs-sum");
+        let reset = |g: &std::path::Path| {
+            let _ = std::fs::remove_dir_all(g);
+            write_logs_fixture(g, &pa, &pb);
+        };
+
+        // 1) 文本：默认项目过滤 + tail=0 → 7 条本项目记录
+        reset(&g1);
+        let (out1, err1, ok1) = run_logs_cli(
+            &tb,
+            &proj_a,
+            &g1,
+            &st_dir,
+            &cfg,
+            &["--summary", "--tail", "0"],
+        );
+        assert!(ok1, "{err1}");
+        assert!(
+            out1.starts_with(&format!(
+                "vibe-goal 日志汇总（项目 {}；共匹配 7 条；源：{}）",
+                proj_a.display(),
+                g1.join("goal.log").display()
+            )),
+            "summary 表头：{out1}"
+        );
+        assert!(out1.contains("事件分布："), "{out1}");
+        assert!(
+            out1.contains("archive=2") && out1.contains("cmd=1") && out1.contains("validate=1"),
+            "事件分布应含各类计数：{out1}"
+        );
+        assert!(out1.contains("cmd 结果：ok=1（成功率 100.0%）"), "{out1}");
+        assert!(
+            out1.contains("cmd 耗时：plan×1（avg 12.0ms / max 12ms）"),
+            "{out1}"
+        );
+        assert!(out1.contains("时间范围："), "{out1}");
+        assert!(!out1.contains("rotate"), "默认不含项目 B：{out1}");
+
+        // 2) JSON：字段齐全 + 坏行容错（fixture 含一行非 JSON）
+        reset(&g1);
+        let (out2, err2, ok2) = run_logs_cli(
+            &tb,
+            &proj_a,
+            &g1,
+            &st_dir,
+            &cfg,
+            &["--summary", "--json", "--tail", "0"],
+        );
+        assert!(ok2, "{err2}");
+        let js2: serde_json::Value = serde_json::from_str(&out2).unwrap();
+        assert_eq!(js2["total_lines"], 7, "{js2}");
+        assert_eq!(js2["by_event"]["archive"], 2, "{js2}");
+        assert_eq!(js2["by_event"]["cmd"], 1, "{js2}");
+        assert_eq!(js2["by_event"]["history"], 1, "{js2}");
+        assert_eq!(js2["by_event"]["hook"], 1, "{js2}");
+        assert_eq!(js2["by_event"]["validate"], 1, "{js2}");
+        assert_eq!(js2["by_event"]["watchdog"], 1, "{js2}");
+        assert_eq!(js2["by_outcome"]["ok"], 1, "{js2}");
+        let cmds2 = js2["commands"].as_array().unwrap();
+        assert_eq!(cmds2.len(), 1, "{js2}");
+        assert_eq!(cmds2[0]["cmd"], "plan");
+        assert_eq!(cmds2[0]["count"], 1);
+        assert_eq!(cmds2[0]["max_duration_ms"], 12);
+        assert!(js2["errors_top"].as_array().unwrap().is_empty(), "{js2}");
+        assert_eq!(js2["earliest_ts"], 1700000001, "{js2}");
+        assert_eq!(js2["latest_ts"], 1700000009, "{js2}");
+
+        // 3) --all：含项目 B（rotate ok + rotate err）→ 9 条，错误 Top 有 pane 未找到
+        reset(&g1);
+        let (out3, err3, ok3) = run_logs_cli(
+            &tb,
+            &proj_a,
+            &g1,
+            &st_dir,
+            &cfg,
+            &["--summary", "--json", "--all", "--tail", "0"],
+        );
+        assert!(ok3, "{err3}");
+        let js3: serde_json::Value = serde_json::from_str(&out3).unwrap();
+        assert_eq!(js3["total_lines"], 9, "{js3}");
+        assert_eq!(js3["by_outcome"]["ok"], 2, "{js3}");
+        assert_eq!(js3["by_outcome"]["err"], 1, "{js3}");
+        let err_top = js3["errors_top"].as_array().unwrap();
+        assert_eq!(err_top.len(), 1, "{js3}");
+        assert_eq!(err_top[0]["error"], "pane 未找到", "{js3}");
+        assert_eq!(err_top[0]["count"], 1, "{js3}");
+        let cmds3 = js3["commands"].as_array().unwrap();
+        let rotate = cmds3.iter().find(|c| c["cmd"] == "rotate").unwrap();
+        assert_eq!(rotate["count"], 2, "{js3}");
+        assert!((rotate["avg_duration_ms"].as_f64().unwrap() - 6.0).abs() < 1e-9);
+        assert_eq!(rotate["max_duration_ms"], 7, "{js3}");
+        // 文本模式错误 Top 段
+        reset(&g1);
+        let (out3t, _, ok3t) = run_logs_cli(
+            &tb,
+            &proj_a,
+            &g1,
+            &st_dir,
+            &cfg,
+            &["--summary", "--all", "--tail", "0"],
+        );
+        assert!(ok3t);
+        assert!(out3t.contains("错误 Top："), "{out3t}");
+        assert!(out3t.contains("1. pane 未找到 ×1"), "{out3t}");
+
+        // 4) 过滤复用：--summary + --event cmd + --all + --cmd rotate → 2 条
+        reset(&g1);
+        let (out4, err4, ok4) = run_logs_cli(
+            &tb,
+            &proj_a,
+            &g1,
+            &st_dir,
+            &cfg,
+            &[
+                "--summary",
+                "--json",
+                "--all",
+                "--event",
+                "cmd",
+                "--cmd",
+                "rotate",
+            ],
+        );
+        assert!(ok4, "{err4}");
+        let js4: serde_json::Value = serde_json::from_str(&out4).unwrap();
+        assert_eq!(js4["total_lines"], 2, "{js4}");
+        assert_eq!(js4["by_outcome"]["ok"], 1, "{js4}");
+        assert_eq!(js4["by_outcome"]["err"], 1, "{js4}");
+        // 过滤后无匹配：文本含「没有匹配」、JSON total_lines=0
+        reset(&g1);
+        let (out5, _, ok5) = run_logs_cli(
+            &tb,
+            &proj_a,
+            &g1,
+            &st_dir,
+            &cfg,
+            &["--summary", "--event", "cmd", "--goal", "g-999"],
+        );
+        assert!(ok5);
+        assert!(out5.contains("没有匹配"), "{out5}");
+        assert!(out5.contains("0 条"), "{out5}");
+        reset(&g1);
+        let (out5j, _, ok5j) = run_logs_cli(
+            &tb,
+            &proj_a,
+            &g1,
+            &st_dir,
+            &cfg,
+            &["--summary", "--json", "--event", "cmd", "--goal", "g-999"],
+        );
+        assert!(ok5j);
+        let js5: serde_json::Value = serde_json::from_str(&out5j).unwrap();
+        assert_eq!(js5["total_lines"], 0, "{js5}");
+
+        // 5) 空日志：明确提示含「没有匹配」与「0 条」
+        let empty_state = root.join("gs-empty");
+        std::fs::create_dir_all(&empty_state).unwrap();
+        let (out6, _, ok6) =
+            run_logs_cli(&tb, &proj_a, &empty_state, &st_dir, &cfg, &["--summary"]);
+        assert!(ok6);
+        assert!(
+            out6.contains("没有匹配") && out6.contains("0 条"),
+            "空日志提示：{out6}"
+        );
+
+        // 6) --stats 新字段：units_note 修正（不再有 skills_note）、stats_extra 四项、文本同步
+        reset(&g1);
+        let (out7, err7, ok7) =
+            run_logs_cli(&tb, &proj_a, &g1, &st_dir, &cfg, &["--stats", "--json"]);
+        assert!(ok7, "{err7}");
+        let js7: serde_json::Value = serde_json::from_str(&out7).unwrap();
+        assert!(
+            js7["units_note"] == "limit fields in MiB; 0 means disabled",
+            "{js7}"
+        );
+        assert!(
+            js7.get("skills_note").is_none(),
+            "skills_note 笔误应已移除：{js7}"
+        );
+        let se = &js7["stats_extra"];
+        assert_eq!(
+            se["goal_event_counts"]["cmd"], 3,
+            "plan + rotate ok/err，含分片：{js7}"
+        );
+        assert_eq!(se["goal_event_counts"]["archive"], 2, "{js7}");
+        assert_eq!(se["last_write_ts"], 1700000009, "{js7}");
+        let expect_pct =
+            js7["total_bytes"].as_f64().unwrap() / js7["max_total_bytes"].as_f64().unwrap() * 100.0;
+        let got_pct = se["cap_usage_pct"].as_f64().unwrap();
+        assert!(
+            (got_pct - expect_pct).abs() < 0.01,
+            "cap_usage_pct 应等于 total/max：{got_pct} vs {expect_pct}"
+        );
+        assert!(
+            se["archive_last_mtime"].as_u64().unwrap() > 0,
+            "归档文件应有 mtime：{js7}"
+        );
+        reset(&g1);
+        let (out8, err8, ok8) = run_logs_cli(&tb, &proj_a, &g1, &st_dir, &cfg, &["--stats"]);
+        assert!(ok8, "{err8}");
+        assert!(out8.contains("汇总：goal.log 事件 "), "文本汇总行：{out8}");
+        assert!(out8.contains("cmd=3"), "{out8}");
+        assert!(out8.contains("总上限占用"), "{out8}");
+        assert!(out8.contains("归档最近写入"), "{out8}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn logs_stats_e2e_text_json_defaults_and_custom() {
         let root = std::env::temp_dir().join(format!("vg-logs-stats-{}", std::process::id()));
@@ -22664,6 +24850,25 @@ mod tests {
         assert_eq!(js["logging"]["archive_keep"], 3, "{js}");
         assert_eq!(js["logging"]["archive_max_mb"], 256, "{js}");
         assert_eq!(js["logging"]["max_total_mb"], 80, "{js}");
+        assert_eq!(
+            js["units_note"], "limit fields in MiB; 0 means disabled",
+            "{js}"
+        );
+        assert!(
+            js.get("skills_note").is_none(),
+            "笔误字段 skills_note 应移除：{js}"
+        );
+        for k in [
+            "goal_event_counts",
+            "last_write_ts",
+            "cap_usage_pct",
+            "archive_last_mtime",
+        ] {
+            assert!(
+                js["stats_extra"].get(k).is_some(),
+                "stats_extra 缺少 {k}：{js}"
+            );
+        }
         assert_eq!(js["goal_log"]["total_bytes"], 12, "{js}");
         assert_eq!(js["goal_log"]["limit_bytes"], 10485760, "{js}");
         assert_eq!(js["goal_log"]["keep"], 3, "{js}");
@@ -23556,6 +25761,12 @@ mod tests {
         let h = help_text();
         for needle in [
             "logs [--tail N]",
+            "--outcome O",
+            "--grep K",
+            "--since T",
+            "--until T",
+            "--events",
+            "--summary",
             "--watchdog",
             "--stats",
             "--prune",
@@ -23576,9 +25787,49 @@ mod tests {
         ] {
             assert!(h.contains(needle), "help 缺少 `{needle}`");
         }
-        assert!(
-            SLASH_COMMAND.contains("logs [--tail N]"),
-            "斜线命令提示缺少 logs"
-        );
+        for needle in [
+            "logs [--tail N]",
+            "--outcome O",
+            "--grep K",
+            "--since T",
+            "--until T",
+            "--events",
+            "--summary",
+        ] {
+            assert!(
+                SLASH_COMMAND.contains(needle),
+                "斜线命令提示缺少 `{needle}`"
+            );
+        }
+    }
+
+    #[test]
+    fn logs_usage_lists_new_flags() {
+        for needle in [
+            "--tail N",
+            "--all",
+            "--event <名称>",
+            "--outcome <结果>",
+            "--goal <GOAL_ID>",
+            "--session <会话>",
+            "--cmd <子命令>",
+            "--grep <关键词>",
+            "--since <时间>",
+            "--until <时间>",
+            "--events",
+            "--watchdog",
+            "--summary [--json]",
+            "--stats [--json]",
+            "--prune [--all]",
+            "--dir <路径>",
+            "--json",
+            "exit=<退出码>",
+            "timeout（超时）",
+            "goal=<GOAL_ID>",
+            "session=<会话>",
+            "cursor=<任务>",
+        ] {
+            assert!(LOGS_USAGE.contains(needle), "LOGS_USAGE 缺少 `{needle}`");
+        }
     }
 }

@@ -14,9 +14,9 @@
 
 | 事件 `event` | 写入时机 | 典型 `extra` 字段 |
 | --- | --- | --- |
-| `cmd` | 任意子命令被调用（`plan`、`task-add`、`start`、`evidence`、`phase`、`finish`、`rotate`、`watchdog`、`hook`、`logs` 等） | `cmd`、`sub`、`outcome`（`ok` / `err`）、`duration_ms`、`dir`、`goal_id`、`session_id`、`argv_sanitized`、`error` / `exit_code` |
-| `history` | goal 过程事件（计划创建、任务添加、开始、证据、阶段推进、达成、复盘等） | `note`、`ts`、`dir`、`cursor` |
-| `validate` | 执行 `validate` 命令后 | `dir`、`cmd`、`outcome`、`summary`、`rounds` |
+| `cmd` | 任意子命令被调用（`plan`、`task-add`、`start`、`evidence`、`phase`、`finish`、`rotate`、`watchdog`、`hook`、`logs` 等） | `cmd`、`sub`（显式命令名，与 `cmd` 同值）、`outcome`（`ok` / `err`）、`duration_ms`、`dir`、`goal_id`、`session_id`、`argv_sanitized`、`exit_code`（成功时的退出码，数值）、`error`（失败时） |
+| `history` | goal 过程事件（计划创建、任务添加、开始、证据、阶段推进、达成、复盘等） | `note`、`ts`、`dir`、`goal_id`、`session_id`、`cursor` |
+| `validate` | 执行 `validate` 命令后 | `dir`、`cmd`、`outcome`（`passed` / `failed` / `timeout`）、`duration_ms`、`summary`、`goal_id`、`session_id`、`cursor` |
 | `hook` | Stop hook 每轮决策 | `decision`（`turn` / `achieved` / `unmet` / `budget-limited` / `auto-paused`）、`dir`、`cursor` |
 | `watchdog` | 看门狗自动动作；默认只记 non-ok，`--verbose` 连 `ok` 也记 | `action`（`nudged` / `rotated` / `dead` / `ok` …）、`auto`、`dir`、`goal_id`、`session_id`、`session`、`cursor`、`note` |
 | `archive` | transcript 归档（`rotate` / `archive_transcript_*`）或 `logs --prune` 清理旧归档 | `dir`、`goal_id`、`session_id`、`archived`、`archive_bytes`、`removed`、`removed_bytes`、`keep`、`max_bytes`、`op`（`prune`） |
@@ -50,19 +50,50 @@ vibe-goal 写入的事件包括：`goal.human-detach`（tmux client-detached hoo
 | `--tail N` | 只显示最近 N 条（`0` = 全部；默认 50） |
 | `--all` | 不按当前项目过滤（显示所有项目） |
 | `--event <名称>` | 按事件类型过滤（`cmd` / `history` / `validate` / `hook` / `watchdog` / `archive`，逗号可多选） |
+| `--outcome <结果>` | 按结果过滤（`ok` / `err` / `passed` / `failed` / `timeout`，逗号可多选，如 `err,timeout`） |
 | `--goal <GOAL_ID>` | 按 goal ID 过滤 |
 | `--session <会话>` | 按 `session_id` / tmux 会话名 / `caller_session` 过滤 |
 | `--cmd <子命令>` | 只看 `cmd` 事件里指定子命令（如 `start`、`finish`） |
-| `--json` | 输出原始 JSON 行（不做可读格式化）；配合 `--watchdog` 输出含分片列表的 JSON |
+| `--grep <关键词>` | 对记录里所有字符串字段（含嵌套对象/数组，如 `detail`、`error`、`argv_sanitized`、`note`）做不区分大小写子串匹配 |
+| `--since <时间>` | 只看该时间及之后的记录（闭区间下界）。支持 epoch 秒、`YYYY-MM-DD`（当天 00:00:00 起）、`YYYY-MM-DD HH:MM[:SS]`、相对时长 `10m` / `2h` / `1d` |
+| `--until <时间>` | 只看该时间及之前的记录（闭区间上界），格式同上；只给日期时截止到当天 `23:59:59`。`--since` 晚于 `--until` 直接报「时间窗口无效」 |
+| `--json` | 输出原始 JSON 行（不做可读格式化）；配合 `--watchdog` / `--events` 输出含分片列表的 JSON |
+| `--events` | 查看 `events.log` 及其轮转分片（与 vibe-anchor 共享的会话级事件），支持 `--tail` / `--event` / `--session` / `--grep` / `--since` / `--until` / `--json`；不按 `dir` 过滤 |
 | `--watchdog` | 查看 `goal-watchdog.log` 文本（含轮转分片 `.1..N`），同样支持 `--tail` / `--all` / `--session` |
-| `--stats [--json]` | 查看各日志 / 归档的磁盘占用与 `[logging]` 上限 |
+| `--summary [--json]` | 对与 `logs` 相同的过滤结果做聚合统计（事件分布、cmd 结果与成功率、cmd 耗时、错误 Top、时间范围；见下文「汇总统计」） |
+| `--stats [--json]` | 查看各日志 / 归档的磁盘占用与 `[logging]` 上限（含 `units_note` 与 `stats_extra`） |
 | `--prune [--all]` | 立即清理归档（当前项目；加 `--all` 则所有项目），打印释放量 |
 | `--dir <路径>` | 指定项目目录（默认当前目录） |
-| `-h`, `--help` | 显示帮助 |
+| `-h`, `--help` | 显示帮助（`LOGS_USAGE`） |
 
-未知参数和位置参数会直接报错，避免拼错时静默忽略。
+未知参数和位置参数会直接报错，避免拼错时静默忽略。时间过滤对缺 `ts` 的旧记录：只在没设时间窗口时保留；`--since` 与 `--until` 都含端点。
 
-`vibe-goal insights` 也会读取 `goal-watchdog.log`，并且通过合并轮转分片（`events::read_all_lines` / `log_files_old_to_new`）统计全部历史 nudge / rotate 次数。
+可读输出（非 `--json` 时）里与操作闭环相关的字段：
+
+- `cmd` 行：`<时间> [cmd <角色>] <sub 或 cmd> <outcome> <耗时>ms [exit=<退出码>] [goal=<goal_id>] [session=<session_id>] [错误：<error>] [argv=[<脱敏参数>]]`。命令名优先取 `sub` 字段，旧记录没有 `sub` 时回退到 `cmd`；`exit_code` 为数值（或数字字符串）时显示为 `exit=0` 这类形式，缺失或非数字则不显示。
+- `validate` 行：`<时间> [validate <角色>] <outcome> <耗时>ms cmd=[<命令>] [— <summary>] [goal=<goal_id>] [session=<session_id>] [cursor=<任务>]`。其中 `outcome` 为 `timeout` 时显示为 `timeout（超时）`；`goal=` / `session=` / `cursor=` 只在字段非空时追加，旧记录（没有这些字段）的输出格式保持不变。
+
+`vibe-goal insights` 也会读取 `goal-watchdog.log`，并且通过合并轮转分片（`events::read_all_lines` / `log_files_old_to_new`）统计全部历史 nudge / rotate 次数；它还读取整个 `goal.log`（跨 `.1..N` 分片与主文件）做操作日志统计，见下文「`insights` 的操作日志统计段」。
+
+## 汇总统计：`logs --summary`
+
+`vibe-goal logs --summary` 对与 `logs` 相同的过滤结果（`--tail` / `--all` / `--event` / `--outcome` / `--goal` / `--session` / `--cmd` / `--grep` / `--since` / `--until`）做聚合，支持 `--json`；坏行与非 JSON 行在读取时跳过。
+
+```bash
+vibe-goal logs --summary --tail 0                       # 当前项目全部日志的事件/命令/错误汇总
+vibe-goal logs --summary --event cmd --outcome err --json
+vibe-goal logs --summary --since 2h --all              # 全部项目最近 2 小时
+```
+
+`--json` 字段：`total_lines`（参与汇总条数）、`by_event`（各 `event` 次数）、`by_outcome`（仅 `cmd` 事件按 `outcome` 计数）、`commands`（每子命令 `{cmd, count, avg_duration_ms, max_duration_ms}`，按 `count` 降序）、`errors_top`（非空 `error` 文本计数 Top 10，`{error, count}`）、`earliest_ts` / `latest_ts`（`ts > 0` 的最小/最大值，无则 `null`）、`earliest_time` / `latest_time`（本地时间，无则空串）。
+
+文本输出：无匹配时打印 `vibe-goal 日志汇总（<scope>）：没有匹配的日志（0 条）`；有匹配时逐行打印 `事件分布：k=v  ...`、`cmd 结果：ok=..  err=..（成功率 X%）`、`cmd 耗时：cmd×n（avg Xms / max Yms）；...`、`错误 Top：` 编号列表。
+
+## `insights` 的操作日志统计段
+
+`vibe-goal insights [--json] [--top N]` 除聚合 goal state 与 watchdog 日志外，还会读取整个 `goal.log` 生成「操作日志统计（goal.log）」段。`--json` 新增 6 个字段：`log_events`（按 `event` 计数）、`cmd_outcomes`（`cmd` 事件按 `outcome` 计数）、`cmd_success_rate`（`ok` 数 / `cmd` 事件总数，范围 0.0~1.0，无 `cmd` 事件为 0.0）、`slowest_cmds`（前 `--top N` 条 `cmd` 事件按 `duration_ms` 降序，`{cmd, outcome, duration_ms}`）、`errors_top`（非空 `error` 文本 Top N，`{error, count}`）、`recent_errors`（最近最多 5 条失败 `cmd`，按 `ts` 升序，`{ts, time, cmd, outcome, duration_ms, error}`）。
+
+文本输出：空 goal.log 时打印 `操作日志统计（goal.log）：0 条`；非空时打印 `事件分布：k=v · k=v`、`cmd 成功率：X.X%（ok=.. · err=..）`（无 `cmd` 事件为 `cmd 成功率：-（无 cmd 事件）`）、`最慢命令：cmd outcome {dur}ms；...`、`错误 Top：` 编号列表、`最近失败：` 列表（`<time> <cmd> <outcome> <dur>ms — <error>`）；各子段为空时省略。
 
 ## 轮转与磁盘上限
 
@@ -125,7 +156,11 @@ vibe-goal logs --stats --all           # 全部已登记项目（含 Registry �
 vibe-goal logs --stats --json          # 机器可读 JSON
 ```
 
-文本输出列出 `goal.log` / `goal-watchdog.log` / `events.log` 三组各自的文件数与总字节、配置的上限（如 `轮转 10 MiB × 3 份`、`不按大小轮转（保留 3 份）`）、每个文件分片的路径与大小，`goal+watchdog 合计` 与总上限状态，以及归档目录数 / 份数 / 字节与每项目占用。`--json` 的字段包括 `logging`（9 个配置项）、`goal_log` / `watchdog_log` / `events_log`（各含 `path`、`total_bytes`、`limit_bytes`、`keep`、`files[]`）、`total_bytes`、`max_total_bytes`、`archive`（`dirs`、`files`、`bytes`、`archive_keep`、`archive_max_bytes`、`projects[]`）。
+文本输出列出 `goal.log` / `goal-watchdog.log` / `events.log` 三组各自的文件数与总字节、配置的上限（如 `轮转 10 MiB × 3 份`、`不按大小轮转（保留 3 份）`）、每个文件分片的路径与大小，`goal+watchdog 合计` 与总上限状态，以及归档目录数 / 份数 / 字节与每项目占用。末尾还有一行汇总：`汇总：goal.log 事件 k=v ...；最近写入 <时间或 ->；总上限占用 X%；归档最近写入 <时间或 ->`（`max_total_mb = 0` 时把占用率一段换成「总上限未启用」）。
+
+`--json` 的字段包括 `logging`（9 个配置项）、`units_note`（固定为 `"limit fields in MiB; 0 means disabled"`，说明 `logging` 上限字段的单位是 MiB、0 表示禁用）、`stats_extra`（汇总字段，见下）、`goal_log` / `watchdog_log` / `events_log`（各含 `path`、`total_bytes`、`limit_bytes`、`keep`、`files[]`）、`total_bytes`、`max_total_bytes`、`archive`（`dirs`、`files`、`bytes`、`archive_keep`、`archive_max_bytes`、`projects[]`）。
+
+`stats_extra` 含 4 项：`goal_event_counts`（`goal.log` 全部分片按 `event` 计数）、`last_write_ts` / `last_write_time`（`goal.log` 最近写入的 epoch 秒与本地时间，无写入时 `0` / 空串）、`cap_usage_pct`（`(goal_bytes + wd_bytes) / max_total_bytes * 100`，总上限为 0 时为 `0.0`）、`archive_last_mtime`（归档文件最近修改时间 epoch 秒，无归档为 `0`）。
 
 ### 清理历史归档：`logs --prune`
 
@@ -150,7 +185,14 @@ vibe-goal logs --prune --json          # 输出 JSON（projects / files_removed 
 - `goal::tests::logs_stats_e2e_text_json_defaults_and_custom`、`logs_prune_e2e_keep_size_all_and_event`：`logs --stats`（默认 / 自定义配置 / `--json` / `--all`）与 `logs --prune`（份数 / 大小 / 幂等 / `--all`）；
 - `goal::tests::logs_rotation_e2e_goal_log_small_threshold`、`logs_rotation_e2e_goal_watchdog_small_threshold`、`logs_rotation_e2e_events_small_threshold`、`logs_rotation_e2e_total_cap_cross_family`：子进程小阈值轮转（`goal.log` / `goal-watchdog.log` / `events.log`）与跨家族总上限删除。
 
-另有 `goal::tests::logs_e2e_default_merges_shards_formats_events_and_tail`、`logs_e2e_filters_json_all_and_watchdog` 覆盖 `logs` 的合并读取、过滤、`--json` 与 `--watchdog`。改完代码后按仓库约定跑：
+- `goal::tests::logs_e2e_default_merges_shards_formats_events_and_tail`、`logs_e2e_filters_json_all_and_watchdog`：`logs` 的合并读取、过滤、`--json` 与 `--watchdog`；
+- `goal::tests::logs_e2e_outcome_time_grep_and_events`：`--outcome` / `--since` / `--until` / `--grep` / `--events`（含 `events.log` 轮转分片、`--tail` / `--event` / `--session` / `--json`）；
+- `goal::tests::build_logs_summary_unit`、`logs_summary_and_stats_extra_e2e`：`logs --summary`（文本与 JSON、过滤组合、空日志、坏行容错）与 `logs --stats --json` 的 `units_note` / `stats_extra`（`goal_event_counts`、`last_write_ts`、`cap_usage_pct`、`archive_last_mtime`）及文本汇总行；
+- `goal::tests::build_log_observability_unit`、`attach_log_observability_to_insights_unit`、`insights_goal_log_observability_e2e`：`insights` 的「操作日志统计（goal.log）」段（6 个 JSON 字段、空日志、跨 `.1` 分片与主文件）；
+- `goal::tests::log_entry_line_cmd_sub_exit_and_validate_timeout_unit`、`logs_e2e_validate_ctx_and_cmd_sub_fields`、`validate_event_carries_goal_session_cursor_unit`：cmd 的 `sub`/`exit_code` 展示、validate 的 `goal_id`/`session_id`/`cursor` 写入与 `timeout（超时）` 展示、`logs --help` 自身也记录带 `sub`/`exit_code` 的 cmd 事件；
+- `goal::tests::help_text_mentions_logs_and_logging_config`、`logs_usage_lists_new_flags`：`help_text()` / `SLASH_COMMAND` / `LOGS_USAGE` 列出 `--outcome` / `--grep` / `--since` / `--until` / `--events` / `--summary` 等新参数。
+
+改完代码后按仓库约定跑：
 
 ```bash
 cargo fmt --all -- --check

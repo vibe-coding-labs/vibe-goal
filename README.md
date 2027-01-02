@@ -175,10 +175,16 @@ Viewing and pruning:
 vibe-goal logs                      # current project, last 50 entries (merges goal.log + rotated shards)
 vibe-goal logs --tail 0 --all       # all projects, all entries
 vibe-goal logs --event watchdog --goal <id> --session <id> --cmd start --json
+vibe-goal logs --outcome err,timeout --since 2h        # filter by outcome and time window (epoch / YYYY-MM-DD / 10m,2h,1d)
+vibe-goal logs --grep rotate --until "2027-01-02 12:00"  # case-insensitive substring over string fields; date-only --until ends at 23:59:59
+vibe-goal logs --events --tail 20   # shared events.log (session-level events) including rotated shards
+vibe-goal logs --summary --json     # aggregate matched entries: event counts, cmd success rate & duration, error top, time range
 vibe-goal logs --watchdog           # view goal-watchdog.log (including shards)
-vibe-goal logs --stats [--json] [--all]   # per-log / archive usage and limits (text or JSON)
+vibe-goal logs --stats [--json] [--all]   # per-log / archive usage and limits (units_note, stats_extra)
 vibe-goal logs --prune [--all] [--json]   # prune old archives now and print freed count / bytes
 ```
+
+Readable output carries the operation-loop fields: `cmd` lines show the `sub` name (falling back to `cmd` on old records), `exit=<code>` when present, plus `goal=` / `session=` when non-empty; `validate` lines render `outcome=timeout` as `timeout（超时）` and append non-empty `goal=` / `session=` / `cursor=`. `vibe-goal insights` adds an operation-log section built from the whole `goal.log` (`log_events`, `cmd_outcomes`, `cmd_success_rate`, `slowest_cmds`, `errors_top`, `recent_errors` in `--json`).
 
 Thresholds and keep counts come from the `[logging]` table in `~/.config/vibe-anchor/config.toml` (`VIBE_ANCHOR_CONFIG` overrides the path); defaults are backward compatible:
 
